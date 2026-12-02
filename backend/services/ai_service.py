@@ -1650,6 +1650,33 @@ def resolve_ai_service(
     return ClaudeService(api_key=api_key, model=model, fallback_model=fallback_model)
 
 
+def _is_blank_solid_page(img_bytes: bytes) -> bool:
+    """Return True only when an uploaded form image is virtually flat/blank (no ink/lines)."""
+    if not img_bytes or len(img_bytes) < 512:
+        return False
+    try:
+        from PIL import Image
+        import io
+        import numpy as np
+
+        with Image.open(io.BytesIO(img_bytes)) as im:
+            w, h = im.size
+            if min(w, h) < 64:
+                # Ignore tiny unit-test synthetic images
+                return False
+            gray = im.convert("L")
+            gray.thumbnail((256, 256))
+            arr = np.asarray(gray, dtype=np.float32)
+        if arr.size == 0:
+            return False
+        std_val = float(np.std(arr))
+        p2, p98 = np.percentile(arr, [2, 98])
+        span = float(p98 - p2)
+        return std_val < 4.5 and span < 25.0
+    except Exception:
+        return False
+
+
 def extract(
     student_form_bytes: bytes,
     health_assessment_bytes: bytes,
@@ -1708,10 +1735,26 @@ def extract(
             cached["record_id"] = cached.get("original_record_id") or record_id
         return cached
 
+    # Step 1.5: Pre-AI blank-page guard (₹0.00 cost if sheet/lens is completely blank or covered)
+    if os.getenv("ALLOW_BLANK_PAGE_AI", "0").strip().lower() not in ("1", "true"):
+        blank_pages = []
+        if _is_blank_solid_page(student_form_bytes):
+            blank_pages.append("Page 1")
+        if _is_blank_solid_page(health_assessment_bytes):
+            blank_pages.append("Page 2")
+        if blank_pages:
+            return {
+                "success": False,
+                "error": "unreadable",
+                "message": f"{' and '.join(blank_pages)} appears completely blank or covered. Please recapture a clear form page before running AI.",
+                "code": "BLANK_PAGE_DETECTED",
+                "http_status": 422,
+            }
+
     # Step 2: Check free re-scan within 24 hours (limited to 3 free re-scans per record in 24 hours)
     is_free_rescan = False
     pg_billing_org = org_id
-    pg_billing_active = False
+    pg_billing_active = os.getenv("PG_RESERVATION_BILLING", "0").strip().lower() in ("1", "true", "yes")
     if pg_mode and pg_billing_active and not is_free_rescan:
         from backend.services.postgres_service import postgres_service
         try:

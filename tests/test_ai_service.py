@@ -464,3 +464,72 @@ def test_salvage_truncated_json_recovers_fields_without_second_call(mock_post):
     assert res["data"]["person_name"] == "Ananya P"
     assert res["data"]["age"] == "11"
     assert res["data"]["gender"] == "Female"
+
+
+def test_blank_solid_page_guard_rejects_flat_image_before_ai(tmp_path):
+    """Blank solid page is rejected locally for Rs.0 instead of sending to Claude Vision."""
+    import io
+    from PIL import Image, ImageDraw
+    from backend.services.ai_service import _is_blank_solid_page, extract
+
+    buf_blank = io.BytesIO()
+    Image.new("RGB", (128, 128), (255, 255, 255)).save(buf_blank, format="JPEG", quality=90)
+    blank_bytes = buf_blank.getvalue()
+
+    buf_ink = io.BytesIO()
+    im_ink = Image.new("RGB", (128, 128), (255, 255, 255))
+    draw = ImageDraw.Draw(im_ink)
+    draw.rectangle([15, 20, 110, 45], outline=(20, 20, 20), width=3)
+    draw.line([15, 70, 105, 70], fill=(10, 10, 10), width=3)
+    im_ink.save(buf_ink, format="JPEG", quality=90)
+    ink_bytes = buf_ink.getvalue()
+
+    assert _is_blank_solid_page(blank_bytes) is True
+    assert _is_blank_solid_page(ink_bytes) is False
+
+    res = extract(
+        student_form_bytes=blank_bytes,
+        health_assessment_bytes=ink_bytes,
+        camp_id="camp_default",
+        org_id="org_default",
+        db_path=str(tmp_path / "blank_guard.db"),
+    )
+    assert res["success"] is False
+    assert res["code"] == "BLANK_PAGE_DETECTED"
+    assert res["http_status"] == 422
+
+
+def test_storage_recovery_rehydrates_missing_local_file(monkeypatch, tmp_path):
+    """If ephemeral local scan file vanishes on Render restart, /api/files/<id> recovers from Supabase Storage."""
+    from backend import app as app_module
+    from backend import database
+    from backend.services.auth_service import create_access_token
+
+    db_file = str(tmp_path / "storage_recovery.db")
+    monkeypatch.setenv("DATABASE_BACKEND", "sqlite")
+    monkeypatch.setenv("PRIVATE_UPLOAD_DIR", str(tmp_path / "uploads"))
+    database.init_db(db_file)
+    app = app_module.create_app(db_path=db_file, database_backend="sqlite")
+    app.config["TESTING"] = True
+    app.config["SUPABASE_ENABLED"] = True
+    client = app.test_client()
+
+    fid = database.save_private_file(
+        org_id="comm_store",
+        record_id="rec_store_1",
+        file_type="scan_page1",
+        filename="p1.jpg",
+        data=b"\xff\xd8\xff\xe0initial-bytes",
+        db_path=db_file,
+    )
+    frec = database.get_file_by_id(fid, db_path=db_file)
+    os.remove(frec["storage_path"])
+    assert not os.path.exists(frec["storage_path"])
+
+    monkeypatch.setattr(app.supabase_service, "download_storage_image", lambda path: b"\xff\xd8\xff\xe0recovered-jpg")
+    monkeypatch.setattr(app.supabase_service, "get_user_communities", lambda uid: [{"community_id": "comm_store", "role": "community_admin", "status": "active"}])
+    tok = create_access_token(user_id="u_store_adm", role="community_admin", org_id="comm_store", email="adm@store.org")
+
+    resp = client.get(f"/api/files/{fid}", headers={"Authorization": f"Bearer {tok}"})
+    assert resp.status_code == 200
+    assert resp.data == b"\xff\xd8\xff\xe0recovered-jpg"

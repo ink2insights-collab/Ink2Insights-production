@@ -3,9 +3,9 @@
  * Connects the phone-first touch UI with Flask REST API & Vision AI.
  */
 
-import { api, offlineQueue, registerOfflineSupport, getFileBlobUrl, refreshAuthSession } from './api.js?v=20261202_v84';
-import { DocumentScanner, DEFAULT_QUALITY_FALLBACK, compressImageBlob } from './scanner.js?v=20261202_v84';
-import { realtimeManager } from './realtime.js?v=20261202_v84';
+import { api, offlineQueue, registerOfflineSupport, getFileBlobUrl, refreshAuthSession } from './api.js?v=20261202_v85';
+import { DocumentScanner, DEFAULT_QUALITY_FALLBACK, compressImageBlob } from './scanner.js?v=20261202_v85';
+import { realtimeManager } from './realtime.js?v=20261202_v85';
 
 
 // DOM Selector Utility
@@ -2072,7 +2072,7 @@ export function applyRoleBasedUI() {
                 <b style="font-size:14px;color:#92400E;display:block;">${escapeHtml(r.person_name || 'Patient')}</b>
                 <small style="color:#B45309;font-size:11px;">Flagged for blur / clarity issue</small>
               </div>
-              <button class="btn" style="width:auto;padding:6px 12px;font-size:12px;background:#D97706;" onclick="window.app.startScan()">Retake Scan</button>
+              <button class="btn" style="width:auto;padding:6px 12px;font-size:12px;background:#D97706;" onclick="window.app.retakeFromRecord('${escapeHtml(r.id || '')}')">Retake Scan</button>
             </div>
           `).join('');
         }
@@ -2778,7 +2778,12 @@ export function bypassQualityAlert() {
   }
 }
 
-export async function startScan(targetPageIndex = null) {
+export async function retakeFromRecord(recordId, targetPageIndex = null) {
+  state.draftRecordId = recordId ? String(recordId).trim() : null;
+  return startScan(targetPageIndex, { preserveDraftRecordId: Boolean(state.draftRecordId) });
+}
+
+export async function startScan(targetPageIndex = null, options = {}) {
   // If targetPageIndex is specified (0 for Page 1, 1 for Page 2), perform single-page retake
   if (targetPageIndex === 0 || targetPageIndex === 1) {
     return retakePage(targetPageIndex);
@@ -2794,6 +2799,9 @@ export async function startScan(targetPageIndex = null) {
     }
   }
 
+  if (!options || !options.preserveDraftRecordId) {
+    state.draftRecordId = null;
+  }
   state.currentScanPage = 0;
   state.retakeTargetPage = null;
   state.pageBlobs = [null, null];
@@ -8740,6 +8748,7 @@ window.app = {
   isReactNativeApp,
   handleNativeScanMessage,
   startScan,
+  retakeFromRecord,
   retakePage,
   backToScan,
   closeScan,

@@ -1209,7 +1209,24 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
 
         storage_path = file_record["storage_path"]
         if not os.path.exists(storage_path):
-            return jsonify({"error": "not_found", "message": "File storage not found"}), 404
+            # Re-hydrate ephemeral container disk from Supabase private Storage if previously backed up
+            recovered_bytes = None
+            if is_supabase_enabled():
+                ext = os.path.splitext(file_record.get("original_filename") or storage_path)[1].lower() or ".jpg"
+                org_part = file_comm or file_record.get("org_id") or "org_default"
+                recovered_bytes = supabase_service.download_storage_image(f"{org_part}/{file_id}{ext}")
+            if recovered_bytes:
+                try:
+                    os.makedirs(os.path.dirname(storage_path), exist_ok=True)
+                    with open(storage_path, "wb") as rf:
+                        rf.write(recovered_bytes)
+                except OSError:
+                    import tempfile
+                    storage_path = os.path.join(tempfile.gettempdir(), f"{file_id}.jpg")
+                    with open(storage_path, "wb") as rf:
+                        rf.write(recovered_bytes)
+            else:
+                return jsonify({"error": "not_found", "message": "File storage not found"}), 404
 
         # BUG-07: Cross-browser review image compatibility for HEIC/HEIF
         # When the stored original is HEIC/HEIF, return a browser-compatible full-resolution JPEG for display.
@@ -6409,7 +6426,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             or request.args.get("model")
         )
 
-        # Emergency AI Kill Switch Check (Fail fast before file writes, image analysis, or reservations)
+        # Emergency AI Kill Switch & Monthly Quota Check (Fail fast before file writes, image analysis, or reservations)
         if database.is_postgres_mode(db_path):
             try:
                 from backend.services.postgres_service import postgres_service
@@ -6419,8 +6436,16 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                         "error": "AI processing is currently paused by administrator kill switch.",
                         "code": "AI_PAUSED"
                     }), 403
+                if os.getenv("ENFORCE_MONTHLY_QUOTA", "1").strip().lower() in ("1", "true", "yes") and is_valid_uuid(str(target_org)):
+                    quota_limit = max(1, int(os.getenv("MONTHLY_QUOTA_LIMIT", "5000")))
+                    if postgres_service.count_records(community_id=str(target_org)) >= quota_limit:
+                        return jsonify({
+                            "success": False,
+                            "error": f"Monthly scan quota ({quota_limit}) reached for this organization.",
+                            "code": "MONTHLY_QUOTA_EXCEEDED"
+                        }), 429
             except Exception as pg_pause_err:
-                logger.warning("Failed to check PG AI pause status: %s", pg_pause_err)
+                logger.warning("Failed to check PG AI pause/quota status: %s", pg_pause_err)
         else:
             try:
                 with database.get_db_connection(db_path) as conn:

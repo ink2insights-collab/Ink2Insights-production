@@ -1801,6 +1801,42 @@ class SupabaseService:
             logger.error("Supabase storage upload error: %s", e)
             return None
 
+    def download_storage_image(self, file_path: str, bucket: str = "intake-scans") -> Optional[bytes]:
+        """Download private object bytes from Supabase Storage using service credentials."""
+        if not self.is_configured() or not file_path:
+            return None
+        clean_path = str(file_path).lstrip("/")
+        headers = {
+            "apikey": self.key,
+            "Authorization": f"Bearer {self.key}",
+        }
+        url = f"{self.url}/storage/v1/object/{bucket}/{clean_path}"
+        try:
+            res = self._session.get(url, headers=headers, timeout=15)
+            if res.status_code == 200 and res.content:
+                return res.content
+            return None
+        except Exception as e:
+            logger.warning("Supabase storage download error (%s): %s", clean_path, e)
+            return None
+
+    def delete_storage_image(self, file_path: str, bucket: str = "intake-scans") -> bool:
+        """Delete an object from Supabase Storage using service credentials."""
+        if not self.is_configured() or not file_path:
+            return False
+        clean_path = str(file_path).lstrip("/")
+        headers = {
+            "apikey": self.key,
+            "Authorization": f"Bearer {self.key}",
+        }
+        url = f"{self.url}/storage/v1/object/{bucket}/{clean_path}"
+        try:
+            res = self._session.delete(url, headers=headers, timeout=10)
+            return res.status_code in (200, 204)
+        except Exception as e:
+            logger.debug("Supabase storage delete error (%s): %s", clean_path, e)
+            return False
+
     def auth_sign_in(self, email: str, password: str) -> Dict[str, Any]:
         """Sign in using Supabase Auth endpoint with mandatory email verification check."""
         if not self.is_configured():

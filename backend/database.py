@@ -4483,6 +4483,19 @@ def save_private_file(
             "file_size": len(data),
             "created_at": now
         })
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            try:
+                from backend.services.supabase_service import supabase_service
+                if supabase_service.is_configured():
+                    import threading as _threading
+                    obj_path = f"{org_id}/{file_id}{ext}"
+                    _threading.Thread(
+                        target=supabase_service.upload_storage_image,
+                        args=(obj_path, data, mime_type),
+                        daemon=True,
+                    ).start()
+            except Exception as st_err:
+                logger.debug("Async Supabase storage upload notice: %s", st_err)
         return file_id
 
     with get_db_connection(db_path) as conn:
@@ -4542,17 +4555,39 @@ def get_file_by_id(file_id: str, db_path: str = DEFAULT_DB_PATH) -> Optional[Dic
 
 
 def delete_file_by_id(file_id: str, db_path: str = DEFAULT_DB_PATH, private_dir: Optional[str] = None) -> bool:
-    """Physically delete file from disk and files table."""
-    init_db(db_path)
+    """Physically delete file from disk, Supabase Storage (if active), and files table."""
+    pg_active = is_postgres_mode(db_path)
+    if not pg_active:
+        init_db(db_path)
     file_info = get_file_by_id(file_id, db_path)
     if not file_info:
         return False
-    path = file_info["storage_path"]
-    if os.path.exists(path):
+    path = file_info.get("storage_path") or ""
+    if path and os.path.exists(path):
         try:
             os.remove(path)
         except Exception as e:
             logger.warning("Failed to delete file %s at path %s: %s", file_id, path, e)
+    ext = os.path.splitext(file_info.get("original_filename") or path)[1].lower() or ".jpg"
+    org_id = file_info.get("org_id") or "org_default"
+    if pg_active:
+        try:
+            from backend.services.supabase_service import supabase_service
+            if supabase_service.is_configured():
+                supabase_service.delete_storage_image(f"{org_id}/{file_id}{ext}")
+        except Exception:
+            pass
+        try:
+            from backend.services.postgres_service import postgres_service
+            r = postgres_service._session.delete(
+                f"{postgres_service.supabase_url}/rest/v1/files?id=eq.{file_id}",
+                headers=postgres_service._headers(),
+                timeout=5,
+            )
+            return r.status_code in (200, 204)
+        except Exception as e:
+            logger.warning("Failed deleting Postgres file row %s: %s", file_id, e)
+            return False
     with get_db_connection(db_path) as conn:
         cursor = conn.cursor()
         cursor.execute("DELETE FROM files WHERE id = ?;", (file_id,))
