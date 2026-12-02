@@ -4433,12 +4433,18 @@ def create_doctor(
 
 def get_private_upload_dir(custom_dir: Optional[str] = None) -> str:
     """Resolve private upload directory outside static root."""
-    target = custom_dir or os.getenv("PRIVATE_UPLOAD_DIR")
+    target = custom_dir or os.getenv("PRIVATE_UPLOAD_DIR") or os.getenv("UPLOAD_DIR")
     if not target or not target.strip():
         base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         target = os.path.join(base_dir, "data", "private_uploads")
-    os.makedirs(target, exist_ok=True)
-    return target
+    try:
+        os.makedirs(target, exist_ok=True)
+        return target
+    except OSError:
+        import tempfile
+        fallback = os.path.join(tempfile.gettempdir(), "private_uploads")
+        os.makedirs(fallback, exist_ok=True)
+        return fallback
 
 
 def save_private_file(
@@ -4452,7 +4458,9 @@ def save_private_file(
     private_dir: Optional[str] = None
 ) -> str:
     """Save upload/scan in private directory outside static root and register in files table."""
-    init_db(db_path)
+    pg_active = is_postgres_mode(db_path)
+    if not pg_active:
+        init_db(db_path)
     p_dir = get_private_upload_dir(private_dir)
     ext = os.path.splitext(filename)[1].lower() or ".jpg"
     rand_name = f"{secrets.token_hex(16)}{ext}"

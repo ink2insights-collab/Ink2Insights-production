@@ -275,6 +275,26 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             "code": "RATE_LIMIT_EXCEEDED"
         }), 429
 
+    @app.errorhandler(Exception)
+    def handle_unexpected_api_error(e):
+        from werkzeug.exceptions import HTTPException
+        if isinstance(e, HTTPException):
+            if request.path.startswith("/api/"):
+                return jsonify({
+                    "error": e.description or str(e),
+                    "code": f"HTTP_{e.code}",
+                    "request_id": getattr(g, "request_id", None),
+                }), e.code
+            return e
+        logger.exception("Unhandled exception on %s %s (request_id=%s)", request.method, request.path, getattr(g, "request_id", None))
+        if request.path.startswith("/api/"):
+            return jsonify({
+                "error": f"Server error ({type(e).__name__}): {str(e)[:140]}",
+                "code": "INTERNAL_SERVER_ERROR",
+                "request_id": getattr(g, "request_id", None),
+            }), 500
+        raise e
+
     @app.before_request
     def enforce_auth_guard():
         from flask import g
@@ -6351,7 +6371,11 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         target_org = None
 
         if camp_id and camp_id != "camp_default":
-            camp_rec = database.get_camp_by_id(camp_id, db_path)
+            try:
+                camp_rec = database.get_camp_by_id(camp_id, db_path)
+            except Exception as camp_lookup_err:
+                logger.warning("extract_document camp lookup warning for %s: %s", camp_id, camp_lookup_err)
+                camp_rec = None
             if camp_rec:
                 c_comm = get_resource_community(camp_rec)
                 if c_comm and (c_comm in verified_comms or not verified_comms):
@@ -6466,11 +6490,20 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         quality_summary_init: Dict[str, Any] = {}
 
         if not defer_preflight:
+            quality_ok = True
             with ThreadPoolExecutor(max_workers=2) as pre_pool:
                 f_save = pre_pool.submit(_save_scan_pages)
                 f_qual = pre_pool.submit(_assess_scan_quality)
-                quality_ok, combined_issues_init, quality_summary_init = f_qual.result()
-                page1_url_init, page2_url_init = f_save.result()
+                try:
+                    quality_ok, combined_issues_init, quality_summary_init = f_qual.result()
+                except Exception as qual_err:
+                    logger.warning("Preflight quality check error for req_id=%s: %s", req_id, qual_err)
+                    quality_ok, combined_issues_init, quality_summary_init = True, [], {}
+                try:
+                    page1_url_init, page2_url_init = f_save.result()
+                except Exception as save_err:
+                    logger.warning("Preflight scan persistence error for req_id=%s: %s", req_id, save_err)
+                    page1_url_init, page2_url_init = "", ""
 
             if not quality_ok and not quality_bypassed:
                 if record_id:
