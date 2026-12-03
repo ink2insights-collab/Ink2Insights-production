@@ -18,7 +18,7 @@ import {
 import { WebView } from 'react-native-webview';
 import DocumentScanner, { ResponseType } from 'react-native-document-scanner-plugin';
 
-const PROD_SERVER_URL = 'https://ink2insights-production-3.onrender.com';
+const PROD_SERVER_URL = 'https://ink2insights-production-4.onrender.com';
 const DEFAULT_SERVER_URL = PROD_SERVER_URL;
 const SHOW_DEV_TOP_BAR = false;
 
