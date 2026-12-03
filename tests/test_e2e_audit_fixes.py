@@ -382,5 +382,36 @@ def test_worker_can_toggle_and_save_screening_consent():
     assert "base.personal_information.consent_screening = $('rev-consent-screening').checked ? 'Yes' : 'No'" in js_src
 
 
+def test_pg_camps_with_stats_includes_progress_pct_and_frontend_fallback(monkeypatch):
+    """Ensure PostgresService.list_camps_with_stats returns progress_pct alongside percent_complete and frontend computes fallback cleanly."""
+    from backend.services.postgres_service import PostgresService
+
+    svc = PostgresService()
+    monkeypatch.setattr(
+        svc,
+        "list_camps",
+        lambda community_id=None: [
+            {"id": "camp_1", "name": "Maharishi", "expected_records": 600, "date_str": None, "community_id": "comm_1"}
+        ],
+    )
+    svc._pg_pool = None
+    fake_rec_resp = MagicMock()
+    fake_rec_resp.status_code = 200
+    fake_rec_resp.json.return_value = [{"camp_id": "camp_1", "status": "approved"}] * 195
+    monkeypatch.setattr(svc._session, "get", lambda *a, **kw: fake_rec_resp)
+
+    enriched = svc.list_camps_with_stats(community_id="comm_1")
+    assert len(enriched) == 1
+    assert enriched[0]["percent_complete"] == 32.5
+    assert enriched[0]["progress_pct"] == 32.5
+
+    js_path = os.path.join(os.path.dirname(__file__), "..", "frontend", "js", "app.js")
+    with open(js_path, "r", encoding="utf-8") as f:
+        js_src = f.read()
+    assert "function _computeCampProgressPct(" in js_src
+    assert "_computeCampProgressPct(activeCamp)" in js_src
+
+
+
 
 

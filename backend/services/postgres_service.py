@@ -833,7 +833,7 @@ class PostgresService:
             stats = counts.get(cid, {"total": 0, "to_check": 0, "reviewed": 0})
             exp = c.get("expected_records") or 100
             scanned = stats["total"]
-            pct = round((scanned / exp * 100), 1) if exp > 0 else 0
+            pct = round((scanned / exp * 100), 1) if exp > 0 else 0.0
             enriched.append({
                 "id": cid,
                 "name": c.get("name"),
@@ -850,6 +850,7 @@ class PostgresService:
                 "to_check": stats["to_check"],
                 "reviewed": stats["reviewed"],
                 "percent_complete": pct,
+                "progress_pct": min(100.0, pct),
                 "status": "completed" if (exp > 0 and scanned >= exp) else "in_progress"
             })
         return enriched

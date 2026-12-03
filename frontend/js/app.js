@@ -3,9 +3,9 @@
  * Connects the phone-first touch UI with Flask REST API & Vision AI.
  */
 
-import { api, offlineQueue, registerOfflineSupport, getFileBlobUrl, refreshAuthSession } from './api.js?v=20261203_v92';
-import { DocumentScanner, DEFAULT_QUALITY_FALLBACK, compressImageBlob } from './scanner.js?v=20261203_v92';
-import { realtimeManager } from './realtime.js?v=20261203_v92';
+import { api, offlineQueue, registerOfflineSupport, getFileBlobUrl, refreshAuthSession } from './api.js?v=20261203_v93';
+import { DocumentScanner, DEFAULT_QUALITY_FALLBACK, compressImageBlob } from './scanner.js?v=20261203_v93';
+import { realtimeManager } from './realtime.js?v=20261203_v93';
 
 
 // DOM Selector Utility
@@ -1867,7 +1867,7 @@ export async function renderHome() {
           const activeList = (state.camps && state.camps.length > 0) ? state.camps : cachedCamps;
           const cachedCamp = activeList.find(c => c.id === state.selectedCampId) || activeList[0];
           if (cachedCamp) {
-            const pct = Math.min(100, Math.round(cachedCamp.progress_pct || 0));
+            const pct = _computeCampProgressPct(cachedCamp);
             if ($('home-ring')) $('home-ring').style.setProperty('--p', pct);
             if ($('home-ring-pct')) $('home-ring-pct').textContent = `${pct}%`;
             if ($('home-camp-title')) $('home-camp-title').textContent = cachedCamp.name;
@@ -1987,13 +1987,14 @@ export async function renderHome() {
     // Update Active Camp Hero Card
     const activeCamp = state.camps.find(c => c.id === state.selectedCampId) || (state.camps.length > 0 ? state.camps[0] : null);
     if (activeCamp) {
-      const pct = Math.min(100, Math.round(activeCamp.progress_pct || 0));
+      const pct = _computeCampProgressPct(activeCamp);
       const ring = $('home-ring');
       if (ring) ring.style.setProperty('--p', pct);
       if ($('home-ring-pct')) $('home-ring-pct').textContent = `${pct}%`;
       if ($('home-camp-title')) $('home-camp-title').textContent = activeCamp.name;
       if ($('home-camp-subtitle')) {
-        $('home-camp-subtitle').textContent = `${activeCamp.total_scanned || 0} of ${activeCamp.expected_records || 100} forms · ${activeCamp.date_str}`;
+        const campDate = _formatCampDateLabel(activeCamp);
+        $('home-camp-subtitle').textContent = `${activeCamp.total_scanned || 0} of ${activeCamp.expected_records || 100} forms${campDate ? ` · ${campDate}` : ''}`;
       }
       if ($('home-camp-status-badge')) $('home-camp-status-badge').textContent = '● Active Camp';
     } else {
@@ -2017,6 +2018,25 @@ export async function renderHome() {
   } catch (err) {
     console.error('Error refreshing home data:', err);
   }
+}
+
+function _computeCampProgressPct(camp) {
+  if (!camp) return 0;
+  const raw = camp.progress_pct ?? camp.percent_complete;
+  if (raw !== undefined && raw !== null && raw !== '' && Number.isFinite(Number(raw))) {
+    return Math.min(100, Math.max(0, Math.round(Number(raw))));
+  }
+  const scanned = Number(camp.total_scanned || 0);
+  const expected = Number(camp.expected_records || 100);
+  return expected > 0 ? Math.min(100, Math.max(0, Math.round((scanned / expected) * 100))) : 0;
+}
+
+function _formatCampDateLabel(camp) {
+  if (!camp) return '';
+  const d = camp.date_str ? String(camp.date_str).trim() : '';
+  if (d && d.toLowerCase() !== 'null' && d.toLowerCase() !== 'undefined') return d;
+  const created = camp.created_at ? String(camp.created_at).slice(0, 10) : '';
+  return created || '';
 }
 
 export function getCurrentUserRole() {
@@ -2216,7 +2236,7 @@ function renderCampsList() {
 
   container.innerHTML = state.camps.map(c => {
     const isSelected = c.id === state.selectedCampId;
-    const pct = Math.min(100, Math.round(c.progress_pct || 0));
+    const pct = _computeCampProgressPct(c);
     const campCode = c.camp_code || '';
     const codeBadge = campCode
       ? `<button type="button" onclick="event.stopPropagation();navigator.clipboard?.writeText('${escapeHtml(campCode)}');window.app?.toast?.('Copied camp code ${escapeHtml(campCode)}');" style="font-size:10.5px;font-weight:800;letter-spacing:0.8px;color:#0F766E;background:#CCFBF1;border:1px solid #99F6E4;padding:2px 8px;border-radius:6px;cursor:pointer;" title="Tap to copy Camp Code for Field Workers">Code: ${escapeHtml(campCode)} 📋</button>`
@@ -7283,7 +7303,7 @@ export async function renderExcelPreview(sheetName = currentExcelSheet) {
       html += `<td>${c.total_scanned || 0}</td>`;
       html += `<td>${c.to_check || 0}</td>`;
       html += `<td>${c.reviewed || 0}</td>`;
-      html += `<td>${Math.round(c.progress_pct || 0)}%</td>`;
+      html += `<td>${_computeCampProgressPct(c)}%</td>`;
       html += `<td>${(c.created_at || '').substring(0, 10)}</td>`;
       html += `</tr>`;
     });
