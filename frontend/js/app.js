@@ -3,9 +3,9 @@
  * Connects the phone-first touch UI with Flask REST API & Vision AI.
  */
 
-import { api, offlineQueue, registerOfflineSupport, getFileBlobUrl, refreshAuthSession } from './api.js?v=20261203_v93';
-import { DocumentScanner, DEFAULT_QUALITY_FALLBACK, compressImageBlob } from './scanner.js?v=20261203_v93';
-import { realtimeManager } from './realtime.js?v=20261203_v93';
+import { api, offlineQueue, registerOfflineSupport, getFileBlobUrl, refreshAuthSession } from './api.js?v=20261203_v94';
+import { DocumentScanner, DEFAULT_QUALITY_FALLBACK, compressImageBlob } from './scanner.js?v=20261203_v94';
+import { realtimeManager } from './realtime.js?v=20261203_v94';
 
 
 // DOM Selector Utility
@@ -4215,9 +4215,7 @@ export async function renderDynamicTemplateReview(record) {
           const rawVal = getDynVal(f.key);
           const valStr = rawVal !== null && rawVal !== undefined ? String(rawVal) : '';
           const isUncertain = uncertainList.includes(f.key);
-          const isIdentity = identityKeys.has(f.key);
-          const isReadOnly = isFieldWorker && !isIdentity;
-          const disAttr = isReadOnly ? 'disabled style="opacity:0.6; cursor:not-allowed; background:#f1f5f9;"' : '';
+          const disAttr = '';
           const reqAttr = f.required ? 'required' : '';
           const warnBadge = isUncertain
             ? `<span class="field-badge-warn" style="display:inline-flex; margin-left:6px;">Check value</span>`
@@ -4622,37 +4620,16 @@ export function renderStaticReview(record) {
   // Focused Bounding Box Crop rendering
   renderFocusedCropSnippets(record);
 
-  // Rule 4.8: For worker, clinical fields are read-only (visibly disabled)
+  // Keep all extracted review attributes editable by both Admin and Field Worker for cross-check corrections
   const currentRole = getCurrentUserRole();
   const isFieldWorker = currentRole === 'worker';
-  const identityInputs = new Set([
-    'rev-consent-screening',
-    'rev-name', 'rev-age', 'rev-gender', 'rev-dob', 'rev-blood', 'rev-blood-group', 'rev-exam-date', 'rev-mobile',
-    'rev-email', 'rev-address', 'rev-id-num', 'rev-doc-id', 'rev-adm-id', 'rev-institution', 'rev-school', 'rev-parent-name',
-    'rev-class', 'rev-section', 'rev-class-and-section', 'rev-roll'
-  ]);
-
   const reviewInputs = document.querySelectorAll('#review input, #review select, #review textarea');
   reviewInputs.forEach(el => {
     if (!el.id) return;
-    if (isFieldWorker) {
-      if (!identityInputs.has(el.id)) {
-        el.disabled = true;
-        el.style.opacity = '0.6';
-        el.style.cursor = 'not-allowed';
-        el.style.backgroundColor = '#f1f5f9';
-      } else {
-        el.disabled = false;
-        el.style.opacity = '1';
-        el.style.cursor = '';
-        el.style.backgroundColor = '';
-      }
-    } else {
-      el.disabled = false;
-      el.style.opacity = '1';
-      el.style.cursor = '';
-      el.style.backgroundColor = '';
-    }
+    el.disabled = false;
+    el.style.opacity = '1';
+    el.style.cursor = '';
+    el.style.backgroundColor = '';
   });
 
   const apprBtn = $('approve-btn');

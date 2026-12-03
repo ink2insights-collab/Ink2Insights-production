@@ -412,6 +412,16 @@ def test_pg_camps_with_stats_includes_progress_pct_and_frontend_fallback(monkeyp
     assert "_computeCampProgressPct(activeCamp)" in js_src
 
 
+def test_review_attributes_editable_for_worker_and_admin():
+    """Ensure verification/review attributes are not disabled in frontend for workers or admins."""
+    js_path = os.path.join(os.path.dirname(__file__), "..", "frontend", "js", "app.js")
+    with open(js_path, "r", encoding="utf-8") as f:
+        js_src = f.read()
+    assert "const isReadOnly = isFieldWorker && !isIdentity;" not in js_src
+    assert "cursor = 'not-allowed'" not in js_src
+
+
+
 
 
 
