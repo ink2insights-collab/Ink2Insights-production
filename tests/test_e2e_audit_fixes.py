@@ -220,3 +220,21 @@ def test_ai_service_does_not_swallow_internal_typeerror(tmp_path, monkeypatch):
 
     assert res["success"] is False
     assert mock_svc.extract_from_images.call_count == 1
+
+
+def test_production_create_app_extract_job_route_has_no_free_var_re(audit_env):
+    """Ensure polling /api/extract/jobs/<job_id> does not raise NameError for free variable 're' in production."""
+    _, client, _ = audit_env
+    alpha_tok = create_access_token(
+        user_id="doc_alpha",
+        role="community_admin",
+        org_id="comm_alpha",
+        email="alpha@clinic.org",
+    )
+    res = client.get(
+        "/api/extract/jobs/extjob_1796257661214_a7869959",
+        headers={"Authorization": f"Bearer {alpha_tok}"},
+    )
+    assert res.status_code == 404
+    assert res.get_json()["message"] == "Extraction job not found."
+

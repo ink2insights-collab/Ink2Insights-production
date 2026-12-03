@@ -3,9 +3,9 @@
  * Connects the phone-first touch UI with Flask REST API & Vision AI.
  */
 
-import { api, offlineQueue, registerOfflineSupport, getFileBlobUrl, refreshAuthSession } from './api.js?v=20261203_v86';
-import { DocumentScanner, DEFAULT_QUALITY_FALLBACK, compressImageBlob } from './scanner.js?v=20261203_v86';
-import { realtimeManager } from './realtime.js?v=20261203_v86';
+import { api, offlineQueue, registerOfflineSupport, getFileBlobUrl, refreshAuthSession } from './api.js?v=20261203_v87';
+import { DocumentScanner, DEFAULT_QUALITY_FALLBACK, compressImageBlob } from './scanner.js?v=20261203_v87';
+import { realtimeManager } from './realtime.js?v=20261203_v87';
 
 
 // DOM Selector Utility
@@ -2180,6 +2180,7 @@ export function applyRoleBasedUI() {
   document.querySelectorAll('.admin-only-section, #settings-admin-billing, #settings-admin-community').forEach(el => {
     el.style.display = isAdmin ? '' : 'none';
   });
+  if ($('approve-btn')) $('approve-btn').style.display = isAdmin ? '' : 'none';
 
   // Worker-only profile sections (e.g. Worker Password setup)
   document.querySelectorAll('.worker-only-section').forEach(el => {

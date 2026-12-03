@@ -183,7 +183,6 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         )
         # In development/testing, allow exp:// scheme and wildcard ports for mobile testing
         cors_origins.append("exp://*")
-        import re
         for origin in list(cors_origins):
             if "localhost" in origin or "127.0.0.1" in origin:
                 base_origin = re.sub(r':\d+$', ':*', origin)
