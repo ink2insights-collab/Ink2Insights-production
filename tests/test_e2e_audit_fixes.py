@@ -322,3 +322,49 @@ def test_pg_create_record_resolves_camp_default_to_active_or_new_camp(audit_env,
     assert res2.get_json()["camp_id"] == uuid_created
 
 
+def test_worker_login_prefers_camp_assigned_account_over_legacy_orphan(audit_env, monkeypatch):
+    """Ensure /api/auth/worker-login picks the camp-assigned account when duplicate worker names exist, and blocks unassigned logins with 403."""
+    from backend.services.auth_service import hash_pin
+
+    app, client, _ = audit_env
+    pin_h, pin_s = hash_pin("1234")
+    orphan_wrk = {"id": "wrk_orphan_old", "email": "wrk_orphan_old@worker.camp", "full_name": "Jeya Suriya.M", "community_id": "comm_alpha", "pin_hash": pin_h, "pin_salt": pin_s}
+    active_wrk = {"id": "wrk_active_new", "email": "wrk_active_new@worker.camp", "full_name": "Jeya Suriya.M", "community_id": "comm_alpha", "pin_hash": pin_h, "pin_salt": pin_s}
+
+    fake_resp = MagicMock()
+    fake_resp.status_code = 200
+    fake_resp.json.return_value = [orphan_wrk, active_wrk]
+
+    fake_sup = MagicMock()
+    fake_sup.is_configured.return_value = True
+    fake_sup.is_available.return_value = True
+    fake_sup.url = "https://example.supabase.co"
+    fake_sup._headers.return_value = {}
+    fake_sup._session.get.return_value = fake_resp
+    fake_sup.list_worker_assigned_camps.side_effect = lambda wid: (
+        [{"id": "camp_alpha", "name": "Alpha Camp", "community_id": "comm_alpha"}] if wid == "wrk_active_new" else []
+    )
+
+    monkeypatch.setitem(app.config, "SUPABASE_ENABLED", True)
+    monkeypatch.setitem(app.config, "supabase_service", fake_sup)
+
+    res = client.post(
+        "/api/auth/worker-login",
+        json={"worker_name": "Jeya Suriya.M", "password": "1234"},
+    )
+    assert res.status_code == 200, res.get_json()
+    data = res.get_json()
+    assert data["user"]["id"] == "wrk_active_new"
+    assert len(data["assigned_camps"]) == 1
+
+    # When NO candidate has an assigned camp -> reject with clear 403 NO_ASSIGNED_CAMP
+    fake_resp.json.return_value = [orphan_wrk]
+    res_unassigned = client.post(
+        "/api/auth/worker-login",
+        json={"worker_name": "Jeya Suriya.M", "password": "1234"},
+    )
+    assert res_unassigned.status_code == 403
+    assert res_unassigned.get_json()["code"] == "NO_ASSIGNED_CAMP"
+
+
+

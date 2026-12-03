@@ -5565,7 +5565,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 escaped_name = worker_name.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_").replace("*", "\\*")
                 q_name = _up.quote(escaped_name, safe="")
                 r = supabase_service._session.get(
-                    f"{supabase_service.url}/rest/v1/doctors?community_role=eq.worker&is_active=eq.true&full_name=ilike.{q_name}&select=id,email,full_name,community_id,community_code,pin_hash,pin_salt",
+                    f"{supabase_service.url}/rest/v1/doctors?community_role=eq.worker&is_active=eq.true&full_name=ilike.{q_name}&select=id,email,full_name,community_id,community_code,pin_hash,pin_salt,created_at&order=created_at.desc",
                     headers=supabase_service._headers(),
                     timeout=5,
                 )
@@ -5588,18 +5588,40 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             except Exception:
                 pass
 
-        matched = None
-        for cand in candidates:
-            if cand.get("pin_hash") and verify_pin(password, cand["pin_hash"], cand.get("pin_salt")):
-                matched = cand
-                break
-
-        if not matched:
+        verified_cands = [
+            cand for cand in candidates
+            if cand.get("pin_hash") and verify_pin(password, cand["pin_hash"], cand.get("pin_salt"))
+        ]
+        if not verified_cands:
             record_login_attempt(lock_key, success=False)
             return jsonify({
                 "error": "Invalid worker name or password. If you haven't set a password yet, join with your Camp Code first.",
                 "code": "INVALID_CREDENTIALS",
             }), 401
+
+        def _get_worker_camps(wid: str) -> List[Dict[str, Any]]:
+            camps_found = database.list_worker_assigned_camps(wid, db_path=db_path) or []
+            if not camps_found and is_supabase_enabled():
+                camps_found = supabase_service.list_worker_assigned_camps(wid) or []
+            return camps_found
+
+        # When multiple worker rows share the same name (e.g. legacy row without camp_members),
+        # prefer the verified account that has active assigned camps.
+        matched = verified_cands[0]
+        assigned_camps = _get_worker_camps(matched["id"])
+        if not assigned_camps and len(verified_cands) > 1:
+            for alt in verified_cands[1:]:
+                alt_camps = _get_worker_camps(alt["id"])
+                if alt_camps:
+                    matched = alt
+                    assigned_camps = alt_camps
+                    break
+
+        if not assigned_camps:
+            return jsonify({
+                "error": "No active camp is assigned to this worker account. Please sign in once using your Camp Join Code (CAMP-XXXXXX).",
+                "code": "NO_ASSIGNED_CAMP",
+            }), 403
 
         record_login_attempt(lock_key, success=True)
         worker_id = matched["id"]
@@ -5607,9 +5629,6 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         resolved_name = matched.get("full_name") or worker_name
         camp_comm = matched.get("community_id") or "comm_default"
 
-        assigned_camps = database.list_worker_assigned_camps(worker_id, db_path=db_path) or []
-        if not assigned_camps and is_supabase_enabled():
-            assigned_camps = supabase_service.list_worker_assigned_camps(worker_id) or []
         if assigned_camps and assigned_camps[0].get("community_id"):
             camp_comm = assigned_camps[0]["community_id"]
 

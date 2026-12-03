@@ -3,9 +3,9 @@
  * Connects the phone-first touch UI with Flask REST API & Vision AI.
  */
 
-import { api, offlineQueue, registerOfflineSupport, getFileBlobUrl, refreshAuthSession } from './api.js?v=20261203_v90';
-import { DocumentScanner, DEFAULT_QUALITY_FALLBACK, compressImageBlob } from './scanner.js?v=20261203_v90';
-import { realtimeManager } from './realtime.js?v=20261203_v90';
+import { api, offlineQueue, registerOfflineSupport, getFileBlobUrl, refreshAuthSession } from './api.js?v=20261203_v91';
+import { DocumentScanner, DEFAULT_QUALITY_FALLBACK, compressImageBlob } from './scanner.js?v=20261203_v91';
+import { realtimeManager } from './realtime.js?v=20261203_v91';
 
 
 // DOM Selector Utility
@@ -3687,13 +3687,28 @@ export async function saveAndExtract() {
   const runBtn = $('extract-run-btn');
 
   let campsList = _hydrateCampsFromCache();
+  let campsFetchErr = null;
   if (campsList.length === 0 && typeof api.getCamps === 'function') {
-    const fetchedCamps = await api.getCamps().catch(() => []);
+    const fetchedCamps = await api.getCamps().catch((e) => { campsFetchErr = e; return []; });
     if (Array.isArray(fetchedCamps) && fetchedCamps.length > 0) {
       campsList = fetchedCamps;
       state.camps = fetchedCamps;
       if (!state.selectedCampId) state.selectedCampId = fetchedCamps[0].id;
       _populatePairsCampInputs(fetchedCamps, true);
+    }
+  }
+  if (campsList.length === 0) {
+    if (campsFetchErr && campsFetchErr.status === 403 && campsFetchErr.data?.code === 'MISSING_TENANT_IDENTITY') {
+      const noTenantMsg = 'Account has no active clinic or camp membership yet. Please join with a Camp Code or ask your Admin.';
+      toast(noTenantMsg, true);
+      if (err) err.textContent = noTenantMsg;
+      return;
+    }
+    if (state.userRole === 'worker') {
+      const noCampMsg = 'No active camp is assigned to this worker login. Please sign out and sign in once using your Camp Join Code (CAMP-XXXXXX).';
+      toast(noCampMsg, true);
+      if (err) err.textContent = noCampMsg;
+      return;
     }
   }
   let campId = null;
@@ -3945,7 +3960,7 @@ export async function saveAndExtract() {
 
     const recovered = Boolean(state.draftRecordId && loadPendingExtract(state.draftRecordId));
     const errCode = (ex.data && ex.data.code) || '';
-    const errDetail = ex.message || (ex.data && (ex.data.message || ex.data.error)) || '';
+    const errDetail = (ex.data && ex.data.message) || ex.message || (ex.data && ex.data.error) || '';
     const errMsg = recovered
       ? `AI scan succeeded and was saved locally, but database filing hit an error${errDetail ? ` (${errDetail})` : ''}. Tap Save again to file without re-scanning.`
       : ((errCode === 'EXTRACTION_OUTCOME_UNCERTAIN' || errCode === 'EXTRACTION_PENDING_RECONCILIATION')
