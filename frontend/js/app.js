@@ -3,9 +3,9 @@
  * Connects the phone-first touch UI with Flask REST API & Vision AI.
  */
 
-import { api, offlineQueue, registerOfflineSupport, getFileBlobUrl, refreshAuthSession } from './api.js?v=20261203_v87';
-import { DocumentScanner, DEFAULT_QUALITY_FALLBACK, compressImageBlob } from './scanner.js?v=20261203_v87';
-import { realtimeManager } from './realtime.js?v=20261203_v87';
+import { api, offlineQueue, registerOfflineSupport, getFileBlobUrl, refreshAuthSession } from './api.js?v=20261203_v88';
+import { DocumentScanner, DEFAULT_QUALITY_FALLBACK, compressImageBlob } from './scanner.js?v=20261203_v88';
+import { realtimeManager } from './realtime.js?v=20261203_v88';
 
 
 // DOM Selector Utility
@@ -7328,8 +7328,9 @@ export async function renderSettings() {
       if ($('settings-community-name')) $('settings-community-name').textContent = wCamp ? wCamp.name : 'No Camp Joined';
     }
 
-    // Fetch Doctor Profile & Community Data from backend API (Doctors / non-passwordless users)
-    const isCampCodeWorker = isWorkerNow && String(state.user?.id || '').startsWith('wrk_');
+    // Fetch Doctor Profile & Community Data from backend API (Admins / non-camp-code accounts)
+    const workerUid = String(state.user?.id || state.user?.user_id || state.doctorProfile?.id || '');
+    const isCampCodeWorker = isWorkerNow && (workerUid.startsWith('wrk_') || email.endsWith('@worker.camp'));
     if (!isCampCodeWorker) {
       try {
         const profile = await api.getDoctorProfile();

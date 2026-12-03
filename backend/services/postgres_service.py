@@ -1584,7 +1584,8 @@ class PostgresService:
                     })
 
         review_payload = dict(update_data)
-        review_payload["status"] = "reviewed"
+        req_status = str(update_data.get("status") or "").strip().lower()
+        review_payload["status"] = req_status if req_status in ("needs_review", "needs_manual") else "reviewed"
         review_payload["reviewed_by"] = reviewer
         review_payload["reviewed_at"] = now
         review_payload["edit_history"] = edit_history
