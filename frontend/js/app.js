@@ -3,9 +3,9 @@
  * Connects the phone-first touch UI with Flask REST API & Vision AI.
  */
 
-import { api, offlineQueue, registerOfflineSupport, getFileBlobUrl, refreshAuthSession } from './api.js?v=20261203_v94';
-import { DocumentScanner, DEFAULT_QUALITY_FALLBACK, compressImageBlob } from './scanner.js?v=20261203_v94';
-import { realtimeManager } from './realtime.js?v=20261203_v94';
+import { api, offlineQueue, registerOfflineSupport, getFileBlobUrl, refreshAuthSession } from './api.js?v=20261203_v95';
+import { DocumentScanner, DEFAULT_QUALITY_FALLBACK, compressImageBlob } from './scanner.js?v=20261203_v95';
+import { realtimeManager } from './realtime.js?v=20261203_v95';
 
 
 // DOM Selector Utility
@@ -1069,7 +1069,7 @@ export async function loginDemo() {
   // Resume/retry any queued offline scans using the fresh authenticated token
   try {
     if (navigator.onLine && typeof offlineQueue !== 'undefined') {
-      offlineQueue.drain((p1, p2, hdrs) => api.extractPagesDirect(p1, p2, hdrs), { retryBlocked: true }).catch(() => { });
+      offlineQueue.drain((p1, p2, hdrs, meta) => syncQueuedOfflineScan(p1, p2, hdrs, meta), { retryBlocked: true }).catch(() => { });
     }
   } catch { }
 }
@@ -2404,8 +2404,12 @@ export function handleNativeScanMessage(msg) {
 
   if (msg.type === 'NATIVE_SCAN_CANCELLED') {
     toast('Scanner closed');
+    const wasReviewRetake = state.currentScreen === 'review' && state.activeRecord;
     state.retakeTargetPage = null;
-    if (state.currentScreen === 'scan') {
+    if (wasReviewRetake) {
+      return;
+    }
+    if (state.currentScreen === 'scan' || state.currentScreen === 'pairs') {
       if (state.pageBlobs && (state.pageBlobs[0] || state.pageBlobs[1])) {
         proceedToPairsScreen();
       } else {
@@ -2623,14 +2627,14 @@ export function handleHardwareBack() {
     const m = modals[i];
     if (m.classList.contains('on') || (m.style && m.style.display && m.style.display !== 'none')) {
       m.classList.remove('on');
-      m.style.display = 'none';
+      m.style.display = m.classList.contains('ov') ? '' : 'none';
       return true;
     }
   }
   // 2. Pop internal screen history or leave scan/pairs/review safely
   const cur = state.currentScreen;
   if ((state.screenHistory && state.screenHistory.length > 0) ||
-    ['scan', 'pairs', 'review', 'camps', 'students', 'records', 'analytics', 'settings', 'export'].includes(cur)) {
+    ['scan', 'pairs', 'review', 'records', 'analytics', 'settings', 'export'].includes(cur)) {
     goBack();
     return true;
   }
@@ -3468,6 +3472,11 @@ function _populatePairsCampInputs(campsList, preserveUserTyped = false) {
 
 function proceedToPairsScreen() {
   state.retakeTargetPage = null;
+  const runBtn = $('extract-run-btn');
+  if (runBtn) {
+    runBtn.disabled = false;
+    runBtn.innerHTML = `<svg viewBox="0 0 24 24" style="width:18px;height:18px;"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z" /></svg> Save &amp; Transcribe Document Pages`;
+  }
   const p1 = state.pageUrls[0];
   const p2 = state.pageUrls[1];
 
@@ -4755,7 +4764,8 @@ export function parseClinicalDate(dateStr) {
     const yr = parseInt(isoMatch[1], 10);
     const mo = parseInt(isoMatch[2], 10);
     const dy = parseInt(isoMatch[3], 10);
-    if (mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31) {
+    const maxYr = new Date().getFullYear() + 1;
+    if (yr >= 1900 && yr <= maxYr && mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31) {
       const d = new Date(yr, mo - 1, dy);
       if (d.getFullYear() === yr && d.getMonth() === mo - 1 && d.getDate() === dy) {
         return { date: d, isAmbiguous: false, raw: s, error: null };
@@ -4954,6 +4964,8 @@ export async function checkDuplicatePatient() {
       const res = await api.checkDuplicate(campId, name, phone, currentRecordId);
       if (res && res.has_duplicate && res.existing_record) {
         alertEl.style.display = 'block';
+        const parentAlerts = $('review-clinical-alerts');
+        if (parentAlerts) parentAlerts.style.display = 'flex';
         const ex = res.existing_record;
         const sourceTag = res.source === 'cloud' ? ' <span style="background:#FEF3C7;color:#92400E;padding:1px 6px;border-radius:4px;font-size:10px;font-weight:700;">SYNCED ACROSS DEVICES</span>' : '';
         if (alertMsg) {
@@ -5030,26 +5042,29 @@ export function onVitalsChanged() {
 
 export function isFieldAbnormal(fieldKey, value, ctx = {}) {
   if (value === null || value === undefined) return false;
-  const valStr = String(value).trim();
+  const valStr = String(value).replace(/^'+/, '').trim();
   if (!valStr) return false;
   const low = valStr.toLowerCase();
 
   const k = fieldKey.toLowerCase().replace(/^rev-/, '').replace(/^dyn-field-/, '');
 
-  // Handle systemic normal/abnormal status columns first (where "No" means abnormal)
+  // Handle systemic normal/abnormal status columns first
   const sysStatusKeys = [
-    'ear', 'nose', 'throat', 'sys-rs', 'sys-cvs', 'sys-abdomen', 'sys-cns', 'sys-ent', 'sys-skin',
-    'respiratory_system', 'cardiovascular_system', 'central_nervous_system', 'skin', 'hair',
+    'sys-rs', 'sys-cvs', 'sys-abdomen', 'sys-cns', 'sys-ent', 'sys-skin',
+    'respiratory_system', 'cardiovascular_system', 'central_nervous_system',
     'musculoskeletal_system', 'others', 'psychological_consultation'
   ];
+  if (['n (circled)', 'circled n'].includes(low)) return false;
   if (sysStatusKeys.includes(k)) {
-    if (['no', 'abnormal', 'abn', 'defective', 'n'].includes(low)) return true;
-    if (['yes', 'normal', 'nad', 'wnl', 'clear', 'intact', 'healthy', 'y'].includes(low)) return false;
+    if (['abnormal', 'abn', 'defective'].includes(low)) return true;
+    if (!ctx.isPaed && ['no', 'n'].includes(low)) return true;
+    if (['yes', 'normal', 'nad', 'wnl', 'clear', 'intact', 'healthy', 'y', 'n', 'n (circled)', 'circled n'].includes(low)) return false;
   }
 
   if ([
-    'none', 'nil', 'n/a', 'na', '-', '--', 'missing', 'unassessed', 'not assessed',
+    'none', 'nil', 'n/a', 'na', '-', '--', 'missing', 'unassessed', 'not assessed', 'not recorded',
     'absent', 'nad', 'wnl', 'normal', 'clear', 'intact', 'healthy', 'no', 'regular',
+    'n', 'n (circled)', 'circled n', 'normal (nad)', 'no abnormality', 'no abnormalities',
     'given', 'given / positive', 'routine', 'routine hygiene', 'brush twice daily'
   ].includes(low)) {
     return false;
@@ -5062,7 +5077,7 @@ export function isFieldAbnormal(fieldKey, value, ctx = {}) {
     const dia = parts[1] ? parseInt(parts[1], 10) : null;
     if (isNaN(sys)) return false;
     if (ctx.isPaed) {
-      if (!ctx.age || isNaN(ctx.age) || ctx.age <= 0) return false;
+      if (ctx.age === null || ctx.age === undefined || isNaN(ctx.age) || ctx.age < 0) return false;
       const ageInt = Math.min(17, Math.max(1, Math.round(ctx.age)));
       const bpRef = (typeof PAED_BP_REF !== 'undefined' ? PAED_BP_REF : {})[ctx.sexNorm || 'M']?.[ageInt];
       if (bpRef) {
@@ -5084,7 +5099,7 @@ export function isFieldAbnormal(fieldKey, value, ctx = {}) {
     const bmiVal = parseFloat(nums[0]);
     if (isNaN(bmiVal)) return false;
     if (ctx.isPaed) {
-      if (!ctx.age || isNaN(ctx.age) || ctx.age <= 0) return false;
+      if (ctx.age === null || ctx.age === undefined || isNaN(ctx.age) || ctx.age < 0) return false;
       if (ctx.age < 2.0 || ctx.age >= 18.0) return false;
       const ageInt = Math.round(ctx.age);
       const lms = (typeof IAP_LMS_BMI !== 'undefined' ? IAP_LMS_BMI : {})[ctx.sexNorm || 'M']?.[ageInt];
@@ -5223,8 +5238,10 @@ export function isFieldAbnormal(fieldKey, value, ctx = {}) {
 
   // 13. Systemic Exam details
   if (['sys-rs', 'sys-cvs', 'sys-abdomen', 'sys-cns', 'sys-ent', 'sys-skin', 'sys-hair', 'respiratory_system', 'cardiovascular_system', 'central_nervous_system', 'ear', 'nose', 'throat', 'skin', 'hair', 'musculoskeletal_system', 'otoscope_right_ear', 'otoscope_left_ear', 'sys_nose', 'sys_throat', 'sys_skin', 'sys_hair', 'sys_other_systems', 'ent', 'abdomen', 'cns', 'sys_abdomen', 'sys_cns', 'ent-rear', 'ent-lear', 'ent-nose', 'ent-throat'].includes(k)) {
-    const lowCleaned = low.replace(/\b(non-?tender|not\s+tender|no\s+organomegaly|no\s+hepatomegaly|no\s+splenomegaly|no\s+mass|no\s+murmur[s]?|no\s+added\s+sounds?|no\s+lesions?)\b/g, '');
-    const normalPhrases = ['normal', 'nad', 'wnl', 'clear', 'intact', 'unremarkable', 'nil', 'none', 'healthy', 'patent', 'tm intact', 'intact tm', 's1s2 heard', 'no abnormality', 'vesicular', 'soft, non-tender', 'soft non-tender', 'soft', 'conscious, oriented', 'conscious oriented', 'conscious', 'oriented', 'not recorded'];
+    const lowCleaned = low
+      .replace(/\b(no(?:\s+active)?|without|absent|nil)\s+(?:[a-z]+\s+){0,2}(lesions?|rash|eczema|scabies|dermatitis|pityriasis|discharge|polyp|congestion|infection|tonsill\w*|wax|impaction|perforation|murmur[s]?|wheeze|rhonchi|crepitation[s]?|creps|tender\w*|organomegaly|hepatomegaly|splenomegaly|mass|abnormal\w*|lice|nits|alopecia|dandruff)\b/g, '')
+      .replace(/\b(non-?tender|not\s+tender|no\s+added\s+sounds?)\b/g, '');
+    const normalPhrases = ['normal', 'nad', 'wnl', 'clear', 'intact', 'unremarkable', 'nil', 'none', 'healthy', 'patent', 'tm intact', 'intact tm', 's1s2 heard', 'no abnormality', 'no abnormalities', 'vesicular', 'soft, non-tender', 'soft non-tender', 'soft', 'conscious, oriented', 'conscious oriented', 'conscious', 'oriented', 'not recorded', 'n (circled)', 'circled n'];
     const abnPhrases = ['wax', 'csom', 'aom', 'dull', 'retracted', 'perforation', 'discharge', 'abnormal', 'congestion', 'infection', 'impaction', 'cerumen', 'fluid', 'dns', 'deviated', 'polyp', 'rhinitis', 'obstruction', 'tonsill', 'pharyng', 'erythem', 'exudat', 'inflam', 'swollen', 'pityriasis', 'eczema', 'scabies', 'rash', 'lesion', 'hypopigmented', 'dermatitis', 'pediculosis', 'lice', 'nits', 'alopecia', 'dandruff', 'murmur', 'wheeze', 'rhonchi', 'crepitation', 'creps', 'hepatomegaly', 'splenomegaly', 'mass', 'tender', 'organomegaly'];
     if (normalPhrases.some(n => low === n || low.startsWith(n) || lowCleaned.includes(n))) {
       if (!abnPhrases.some(a => lowCleaned.includes(a))) return false;
@@ -5294,7 +5311,7 @@ export function evaluateAndApplyFieldHighlighting(record = null) {
   let ageVal = null;
   if (rawAge) {
     const parsedAge = parseFloat(rawAge);
-    if (!isNaN(parsedAge) && parsedAge > 0) ageVal = parsedAge;
+    if (!isNaN(parsedAge) && parsedAge >= 0) ageVal = parsedAge;
   }
   if (ageVal === null && rawDob && rawExam) {
     const ageRes = calculateCompletedAge(rawDob, rawExam);
@@ -5951,8 +5968,11 @@ export function buildFullStructuredReviewPayload() {
   if ($('rev-dob')) base.personal_information.dob = $('rev-dob').value.trim();
   if ($('rev-doc-id')) base.personal_information.doc_id = $('rev-doc-id').value.trim();
   if ($('rev-adm-id')) base.personal_information.admission_id = $('rev-adm-id').value.trim();
-  if ($('dyn-field-class_and_section')) base.personal_information.class_and_section = $('dyn-field-class_and_section').value.trim();
-  if ($('rev-class-and-section')) base.personal_information.class_and_section = $('rev-class-and-section').value.trim();
+  if ($('dyn-field-class_and_section')) {
+    base.personal_information.class_and_section = $('dyn-field-class_and_section').value.trim();
+  } else if ($('rev-class-and-section')) {
+    base.personal_information.class_and_section = $('rev-class-and-section').value.trim();
+  }
   if ($('rev-school')) base.personal_information.school_college_name = $('rev-school').value.trim();
   if ($('rev-parent-name')) base.personal_information.parent_or_spouse = $('rev-parent-name').value.trim();
   if ($('rev-mobile')) base.personal_information.mobile_number = $('rev-mobile').value.trim();
@@ -6440,6 +6460,7 @@ export async function saveDraftReview() {
     }
 
     await api.reviewRecord(state.activeRecord.id, updates, state.doctorName);
+    state.reviewDirty = false;
     await api.unlockRecord(state.activeRecord.id, state.doctorName).catch(() => { });
     toast('Draft review saved (record remains in To check).');
     go('records');
@@ -6504,9 +6525,16 @@ export async function renderRecords() {
   }
 
   try {
-    const rawRecords = await api.getRecords(null, null);
+    const targetCampId = (state.selectedCampId && state.selectedCampId !== 'all') ? state.selectedCampId : null;
+    const rawRecords = await api.getRecords(targetCampId, null, { limit: targetCampId ? 2000 : 1000 });
     const records = Array.isArray(rawRecords) ? rawRecords : (rawRecords?.records || rawRecords || []);
-    state.records = Array.isArray(records) ? records : [];
+    if (targetCampId && Array.isArray(state.records) && state.records.length > 0) {
+      const mergedMap = new Map(state.records.map(r => [r.id, r]));
+      (Array.isArray(records) ? records : []).forEach(r => mergedMap.set(r.id, r));
+      state.records = Array.from(mergedMap.values());
+    } else {
+      state.records = Array.isArray(records) ? records : [];
+    }
     populateOrgSelect();
     filterRecords();
   } catch (err) {
@@ -6514,11 +6542,26 @@ export async function renderRecords() {
   }
 }
 
-export function onRecordsOrgChange() {
+export async function onRecordsOrgChange() {
   const orgSelect = $('records-org-filter');
   const selectedOrg = orgSelect ? orgSelect.value : 'all';
   state.selectedCampId = selectedOrg !== 'all' ? selectedOrg : null;
   filterRecords();
+  try {
+    const targetCampId = state.selectedCampId || null;
+    const rawRecords = await api.getRecords(targetCampId, null, { limit: targetCampId ? 2000 : 1000 });
+    const fetched = Array.isArray(rawRecords) ? rawRecords : (rawRecords?.records || []);
+    if (Array.isArray(fetched) && fetched.length > 0) {
+      if (targetCampId) {
+        const mergedMap = new Map((state.records || []).map(r => [r.id, r]));
+        fetched.forEach(r => mergedMap.set(r.id, r));
+        state.records = Array.from(mergedMap.values());
+      } else {
+        state.records = fetched;
+      }
+      filterRecords();
+    }
+  } catch (_) { }
 }
 
 export function downloadActiveOrgExcel() {
@@ -6588,7 +6631,7 @@ export function filterRecords() {
     orgCountEl.textContent = `${filtered.length} records filed`;
   }
 
-  const orgDlBtn = $('records-org-download-btn');
+  const orgDlBtn = $('records-org-download-btn') || $('records-top-excel-btn');
   if (orgDlBtn) {
     if (selectedOrg !== 'all') {
       const activeCamp = state.camps.find(c => c.id === selectedOrg);
@@ -6681,7 +6724,10 @@ async function triggerDownload(url, filename = 'clinic_records_all.xlsx') {
       if (ticketRes.ok) {
         const ticketData = await ticketRes.json();
         if (ticketData && ticketData.ticket) {
-          downloadUrl = url + (url.includes('?') ? '&' : '?') + 'ticket=' + encodeURIComponent(ticketData.ticket);
+          const parsedUrl = new URL(url, window.location.origin);
+          parsedUrl.searchParams.delete('token');
+          parsedUrl.searchParams.set('ticket', ticketData.ticket);
+          downloadUrl = `${parsedUrl.pathname}${parsedUrl.search}`;
         }
       }
     } catch (_) { }
@@ -6930,19 +6976,23 @@ export async function renderExcelPreview(sheetName = currentExcelSheet) {
   const selCampId = $('export-camp-select')?.value || null;
   const selCampObj = selCampId ? state.camps.find(c => c.id === selCampId) : null;
   const explicitFormType = $('export-form-type-select')?.value || null;
-  const activeFormType = explicitFormType || (selCampObj && selCampObj.target_group) || 'adult';
+  const activeFormType = explicitFormType
+    || (selCampObj && selCampObj.target_group)
+    || ((state.records || []).some(r => r.target_group === 'paediatric' || r.is_paediatric) ? 'paediatric' : 'adult');
   const onlyApproved = $('export-only-reviewed')?.checked || false;
   const campsCountEl = $('excel-camps-count');
   if (campsCountEl) campsCountEl.textContent = state.camps.length;
 
-  // Auto-fetch fresh records if state.records is empty
-  if (!state.records || state.records.length === 0) {
+  // Fetch complete record set when cache is empty or potentially truncated
+  if (!state.records || state.records.length === 0 || state.records.length < (state.stats?.total_scanned || 0) || !state._excelFullLoaded) {
     try {
-      const fresh = await api.getRecords();
+      const fresh = await api.getRecords(null, { limit: 5000 });
       if (Array.isArray(fresh)) {
         state.records = fresh;
+        state._excelFullLoaded = true;
       } else if (fresh && fresh.records) {
         state.records = fresh.records;
+        state._excelFullLoaded = true;
       }
     } catch (_) { }
   }
@@ -7084,7 +7134,10 @@ export async function renderExcelPreview(sheetName = currentExcelSheet) {
     html += `</tr></thead><tbody>`;
 
     list.forEach((r, rowIdx) => {
-      const sr = r.structured_record || {};
+      let sr = r.structured_record || {};
+      if (typeof sr === 'string') {
+        try { sr = JSON.parse(sr); } catch { sr = {}; }
+      }
       const p = sr.personal_information || {};
       const m = sr.medical_history || {};
       const f = sr.family_history || {};
@@ -7127,11 +7180,11 @@ export async function renderExcelPreview(sheetName = currentExcelSheet) {
         }
         return String(v || fallback);
       };
-      const recordAge = parseFloat(getVal(p, 'age', r.age || ''));
+      const recordAge = parseFloat(getVal(p, 'age', r.age !== undefined && r.age !== null ? r.age : ''));
       const recordSex = String(getVal(p, 'gender', r.gender || '')).toUpperCase().startsWith('F') ? 'F' : 'M';
       const rowCtx = {
-        isPaed: true,
-        age: (!isNaN(recordAge) && recordAge > 0) ? recordAge : null,
+        isPaed: isPaediatric || r.target_group === 'paediatric' || Boolean(r.is_paediatric),
+        age: (!isNaN(recordAge) && recordAge >= 0) ? recordAge : null,
         sexNorm: recordSex,
         record: r
       };
@@ -7345,6 +7398,7 @@ export async function saveNewCamp() {
   const name = $('cn')?.value.trim();
   const quota = parseInt($('ci')?.value, 10) || 100;
   const dateStr = $('cd')?.value.trim() || 'Today';
+  const targetGroup = $('cg')?.value || 'paediatric';
   const err = $('cerr');
 
   if (!name) {
@@ -7357,7 +7411,7 @@ export async function saveNewCamp() {
   }
 
   try {
-    const created = await api.createCamp(name, quota, dateStr);
+    const created = await api.createCamp(name, quota, dateStr, 'Chennai Health Camp', targetGroup);
     closeNewCampModal();
     state.selectedCampId = created.id;
     await renderHome();
@@ -7665,6 +7719,11 @@ export async function openTeamManagementModal() {
   const isAdmin = commRole === 'community_admin' || getCurrentUserRole() === 'community_admin';
   const pendingWrap = $('team-pending-memberships-wrap');
   if (pendingWrap) pendingWrap.style.display = 'none';
+
+  // Render cached camp codes immediately while refreshing in background
+  if (Array.isArray(state.camps) && state.camps.length > 0) {
+    renderCampJoinCodesList();
+  }
 
   await Promise.all([
     api.getCamps().then(c => { if (Array.isArray(c)) state.camps = c; }).catch(() => { }),
@@ -8725,16 +8784,12 @@ async function _executeRealtimeCampRefresh(event, currentCampId) {
     if (Array.isArray(campsRes)) {
       state.camps = campsRes;
       renderCampsList();
-      const activeCamp = state.camps.find(c => c.id === currentCampId) || state.camps[0];
-      if (activeCamp) {
-        const toCheckBadge = $('bento-tocheck-badge');
-        if (toCheckBadge) toCheckBadge.textContent = `${activeCamp.to_check || 0} to check`;
-      }
     }
     if (statsRes) {
       state.stats = statsRes;
       if ($('kpi-scanned')) $('kpi-scanned').textContent = statsRes.total_scanned ?? 0;
       if ($('kpi-tocheck')) $('kpi-tocheck').textContent = statsRes.to_check ?? 0;
+      if ($('bento-tocheck-badge')) $('bento-tocheck-badge').textContent = `${statsRes.to_check ?? 0} to check`;
       if ($('kpi-verified')) $('kpi-verified').textContent = statsRes.reviewed ?? 0;
       loadAdminNotifications();
     }
@@ -8818,6 +8873,7 @@ window.app = {
   closeWorkerJoinCampModal,
   submitWorkerJoinCamp,
   onRealtimeCampUpdate,
+  toast,
   state,  // Export state so api.js can check currentScreen
   api,
   classifyFooterLocally,
@@ -9133,7 +9189,7 @@ function initApp() {
             if (isLegacySlug) {
               localStorage.setItem('clinic_community_id', me.active_community_id);
               state.activeCommunity = { id: me.active_community_id, community_id: me.active_community_id };
-              if (typeof loadData === 'function') loadData();
+              if (typeof renderHome === 'function') renderHome();
             }
           }
         }

@@ -29,7 +29,7 @@ from __future__ import annotations
 import math
 import re
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -491,13 +491,19 @@ def parse_clinical_date(date_val: Any) -> Optional[date]:
         p0, p1, p2 = parts[0].strip(), parts[1].strip(), parts[2].strip()
         if p0.isdigit() and p1.isdigit() and p2.isdigit():
             try:
+                max_yr = datetime.now(timezone.utc).year + 1
                 if len(p0) == 4:
-                    return date(int(p0), int(p1), int(p2))
+                    yr_i = int(p0)
+                    if yr_i < 1900 or yr_i > max_yr:
+                        return None
+                    return date(yr_i, int(p1), int(p2))
                 dy = int(p0)
                 mo = int(p1)
                 yr = int(p2)
                 if len(p2) == 2:
                     yr = 2000 + yr if yr <= 50 else 1900 + yr
+                if yr < 1900 or yr > max_yr:
+                    return None
                 return date(yr, mo, dy)
             except (ValueError, OverflowError):
                 return None
@@ -582,7 +588,9 @@ def classify_paediatric(fields: Dict[str, Any]) -> Dict[str, Any]:
         return 1.0
 
     # Core demographics
-    age_raw = _get("age") or _get("age_years")
+    age_raw = _get("age")
+    if age_raw is None or (isinstance(age_raw, str) and not age_raw.strip()):
+        age_raw = _get("age_years")
     sex_raw = _get("gender") or _get("sex")
     weight_raw = _get("weight_kg") or _get("weight")
     height_raw = _get("height_cm") or _get("height")

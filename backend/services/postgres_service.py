@@ -175,9 +175,13 @@ def _coerce_iso_date(val: Any) -> Optional[str]:
     s = str(val).strip()
     if not s:
         return None
+    max_yr = datetime.now(timezone.utc).year + 1
     for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%d/%m/%y", "%d-%m-%y", "%m/%d/%Y"):
         try:
-            return datetime.strptime(s, fmt).strftime("%Y-%m-%d")
+            dt = datetime.strptime(s, fmt)
+            if dt.year < 1900 or dt.year > max_yr:
+                return None
+            return dt.strftime("%Y-%m-%d")
         except ValueError:
             continue
     return None
@@ -704,7 +708,109 @@ class PostgresService:
         return None
 
     def get_doctor_profile(self, doctor_id: str) -> Optional[Dict[str, Any]]:
-        return self.get_doctor_by_email_or_auth(doctor_id)
+        doc = self.get_doctor_by_email_or_auth(doctor_id)
+        if not doc or not isinstance(doc, dict):
+            return doc
+        enriched = dict(doc)
+        comm_id = enriched.get("community_id")
+        try:
+            if comm_id:
+                rc = self._session.get(
+                    f"{self.supabase_url}/rest/v1/communities?id=eq.{comm_id}&select=name,code&limit=1",
+                    headers=self._headers(),
+                    timeout=5,
+                )
+                if rc.status_code == 200 and isinstance(rc.json(), list) and rc.json():
+                    crow = rc.json()[0]
+                    if crow.get("name"):
+                        enriched["community_name"] = crow["name"]
+                    if crow.get("code"):
+                        enriched["community_code"] = crow["code"]
+                rm = self._session.get(
+                    f"{self.supabase_url}/rest/v1/doctors?community_id=eq.{comm_id}&select=id",
+                    headers=self._headers(),
+                    timeout=5,
+                )
+                if rm.status_code == 200 and isinstance(rm.json(), list):
+                    enriched["community_members_count"] = len(rm.json())
+
+            # Count scans, reviews & camps served for this clinician (or community camps for admins)
+            keys = {str(enriched.get("id") or "").strip(), str(enriched.get("auth_id") or "").strip(), str(enriched.get("full_name") or "").strip()}
+            keys.discard("")
+            rec_url = f"{self.supabase_url}/rest/v1/records?select=camp_id,scanned_by,reviewed_by,approved_by&limit=5000"
+            if comm_id:
+                rec_url += f"&community_id=eq.{comm_id}"
+            rr = self._session.get(rec_url, headers=self._headers(), timeout=6)
+            if rr.status_code == 200 and isinstance(rr.json(), list):
+                rows = rr.json()
+                scanned = sum(1 for x in rows if str(x.get("scanned_by") or "").strip() in keys)
+                reviewed = sum(
+                    1 for x in rows
+                    if str(x.get("reviewed_by") or "").strip() in keys or str(x.get("approved_by") or "").strip() in keys
+                )
+                camp_set = {
+                    x.get("camp_id") for x in rows
+                    if x.get("camp_id") and (
+                        str(x.get("scanned_by") or "").strip() in keys
+                        or str(x.get("reviewed_by") or "").strip() in keys
+                        or str(x.get("approved_by") or "").strip() in keys
+                    )
+                }
+                if str(enriched.get("community_role") or "").lower() == "community_admin" and scanned == 0 and reviewed == 0:
+                    # Admin overseeing clinic camps: show total community verified/camps when admin hasn't personally scanned
+                    reviewed = sum(1 for x in rows if x.get("approved_by") or x.get("reviewed_by"))
+                    scanned = len(rows)
+                    camp_set = {x.get("camp_id") for x in rows if x.get("camp_id")}
+                enriched.setdefault("total_scans", scanned)
+                enriched.setdefault("total_reviews", reviewed)
+                enriched.setdefault("camps_count", len(camp_set))
+        except Exception as e:
+            logger.debug("PG get_doctor_profile enrichment notice: %s", e)
+        enriched.setdefault("total_scans", 0)
+        enriched.setdefault("total_reviews", 0)
+        enriched.setdefault("camps_count", 0)
+        return enriched
+
+    def resolve_doctor_id(self, identifier: Optional[str]) -> Optional[str]:
+        """Resolve an auth UUID, email, or doctor id into canonical public.doctors.id."""
+        clean = str(identifier or "").strip()
+        if not clean:
+            return None
+        try:
+            doc = self.get_doctor_by_email_or_auth(clean)
+            if doc and doc.get("id"):
+                return str(doc["id"])
+        except Exception:
+            pass
+        return None
+
+    def get_doctor_names_map(self, identifiers: Optional[List[str]] = None) -> Dict[str, str]:
+        """Map public.doctors id/auth_id/email values to human display names."""
+        out: Dict[str, str] = {}
+        try:
+            r = self._session.get(
+                f"{self.supabase_url}/rest/v1/doctors?select=id,auth_id,email,full_name&limit=1000",
+                headers=self._headers(),
+                timeout=5,
+            )
+            if r.status_code != 200 or not isinstance(r.json(), list):
+                return out
+            for row in r.json():
+                name = str(row.get("full_name") or "").strip()
+                email = str(row.get("email") or "").strip().lower()
+                if not name and email and "@" in email:
+                    name = email.split("@")[0]
+                if not name:
+                    continue
+                if row.get("id"):
+                    out[str(row["id"])] = name
+                if row.get("auth_id"):
+                    out[str(row["auth_id"])] = name
+                if email:
+                    out[email] = name
+        except Exception:
+            pass
+        return out
 
     def create_doctor(self, doc_data: Dict[str, Any]) -> Dict[str, Any]:
         clean = sanitize_for_table("doctors", doc_data)
@@ -805,15 +911,24 @@ class PostgresService:
                     self._pg_pool.putconn(conn)
 
         if not counts:
-            # PostgREST fallback scoped strictly to camp_id + status
+            # PostgREST fallback scoped strictly to camp_id + status (paginated beyond 1000 rows)
             camp_ids = [str(c.get("id")) for c in camps if c.get("id")]
-            url = f"{self.supabase_url}/rest/v1/records?select=camp_id,status"
+            base_url = f"{self.supabase_url}/rest/v1/records?select=camp_id,status"
             if community_id:
-                url += f"&community_id=eq.{community_id}"
+                base_url += f"&community_id=eq.{community_id}"
             elif camp_ids and len(camp_ids) <= 100:
-                url += f"&camp_id=in.({','.join(camp_ids)})"
-            r_rec = self._session.get(url, headers=self._headers(), timeout=5)
-            records = r_rec.json() if r_rec.status_code == 200 else []
+                base_url += f"&camp_id=in.({','.join(camp_ids)})"
+            records: List[Dict[str, Any]] = []
+            offset = 0
+            while offset < 20000:
+                r_rec = self._session.get(f"{base_url}&limit=1000&offset={offset}", headers=self._headers(), timeout=8)
+                if r_rec.status_code != 200 or not isinstance(r_rec.json(), list):
+                    break
+                batch = r_rec.json()
+                records.extend(batch)
+                if len(batch) < 1000:
+                    break
+                offset += 1000
             for rec in records:
                 cid = rec.get("camp_id")
                 if not cid:
@@ -1107,6 +1222,43 @@ class PostgresService:
         r_camps = self._session.get(url, headers=self._headers(), timeout=5)
         if r_camps.status_code == 200:
             active_camps = [c for c in r_camps.json() if not bool(c.get("is_archived"))]
+            if active_camps:
+                counts_map: Dict[str, Dict[str, int]] = {}
+                try:
+                    cids = [str(c.get("id")) for c in active_camps if c.get("id")]
+                    if cids:
+                        r_cnt = self._session.get(
+                            f"{self.supabase_url}/rest/v1/records?select=camp_id,status&camp_id=in.({','.join(cids)})&limit=5000",
+                            headers=self._headers(),
+                            timeout=5,
+                        )
+                        if r_cnt.status_code == 200 and isinstance(r_cnt.json(), list):
+                            for rec in r_cnt.json():
+                                cid_r = str(rec.get("camp_id") or "")
+                                if not cid_r:
+                                    continue
+                                if cid_r not in counts_map:
+                                    counts_map[cid_r] = {"total": 0, "to_check": 0, "reviewed": 0}
+                                counts_map[cid_r]["total"] += 1
+                                st = str(rec.get("status") or "").lower()
+                                if st == "needs_review":
+                                    counts_map[cid_r]["to_check"] += 1
+                                elif st in ("reviewed", "approved"):
+                                    counts_map[cid_r]["reviewed"] += 1
+                except Exception:
+                    counts_map = {}
+                for c in active_camps:
+                    cid_r = str(c.get("id") or "")
+                    st_c = counts_map.get(cid_r, {"total": 0, "to_check": 0, "reviewed": 0})
+                    exp = int(c.get("expected_records") or 100)
+                    scanned = int(st_c["total"])
+                    pct = round((scanned / exp * 100), 1) if exp > 0 else 0.0
+                    c.setdefault("total_scanned", scanned)
+                    c.setdefault("to_check", st_c["to_check"])
+                    c.setdefault("reviewed", st_c["reviewed"])
+                    c.setdefault("percent_complete", pct)
+                    c.setdefault("progress_pct", min(100.0, pct))
+                    c.setdefault("status", "completed" if (exp > 0 and scanned >= exp) else "in_progress")
             if use_cache and lock is not None and cache is not None:
                 with lock:
                     cache[cache_key] = (time.monotonic() + 15.0, [dict(c) for c in active_camps])
@@ -1406,15 +1558,35 @@ class PostgresService:
             base_params.append(f"limit={page_size}")
             base_params.append(f"offset={offset}")
             headers = {**headers, "Prefer": "count=exact"}
+            url = f"{self.supabase_url}/rest/v1/records?{'&'.join(base_params)}"
+            r = self._session.get(url, headers=headers, timeout=10)
+            if r.status_code not in (200, 206):
+                raise RuntimeError(f"Failed listing records from PostgreSQL ({r.status_code}): {r.text}")
+            rows = r.json() or []
         else:
-            base_params.append(f"limit={max(1, int(limit))}")
-
-        url = f"{self.supabase_url}/rest/v1/records?{'&'.join(base_params)}"
-        r = self._session.get(url, headers=headers, timeout=10)
-        if r.status_code not in (200, 206):
-            raise RuntimeError(f"Failed listing records from PostgreSQL ({r.status_code}): {r.text}")
-
-        rows = r.json() or []
+            req_limit = max(1, int(limit))
+            if req_limit <= 1000:
+                base_params.append(f"limit={req_limit}")
+                url = f"{self.supabase_url}/rest/v1/records?{'&'.join(base_params)}"
+                r = self._session.get(url, headers=headers, timeout=10)
+                if r.status_code not in (200, 206):
+                    raise RuntimeError(f"Failed listing records from PostgreSQL ({r.status_code}): {r.text}")
+                rows = r.json() or []
+            else:
+                rows = []
+                offset = 0
+                base_qs = "&".join(base_params)
+                while len(rows) < req_limit:
+                    batch_sz = min(1000, req_limit - len(rows))
+                    url = f"{self.supabase_url}/rest/v1/records?{base_qs}&limit={batch_sz}&offset={offset}"
+                    r = self._session.get(url, headers=headers, timeout=12)
+                    if r.status_code not in (200, 206):
+                        raise RuntimeError(f"Failed listing records from PostgreSQL ({r.status_code}): {r.text}")
+                    batch = r.json() or []
+                    rows.extend(batch)
+                    if len(batch) < batch_sz:
+                        break
+                    offset += batch_sz
         formatted: List[Dict[str, Any]] = []
         for row in rows:
             camp_obj = row.pop("camps", None)
@@ -2205,20 +2377,31 @@ class PostgresService:
 
         base_url = (self.supabase_url or os.getenv("SUPABASE_URL", "")).rstrip("/")
         camps_url = f"{base_url}/rest/v1/camps?select=id"
-        recs_url = f"{base_url}/rest/v1/records?select=status"
+        recs_base_url = f"{base_url}/rest/v1/records?select=status"
         if community_id:
             camps_url += f"&community_id=eq.{community_id}"
-            recs_url += f"&community_id=eq.{community_id}"
+            recs_base_url += f"&community_id=eq.{community_id}"
 
         headers = self._headers()
         with ThreadPoolExecutor(max_workers=2) as pool:
             f_camps = pool.submit(self._session.get, camps_url, headers=headers, timeout=5)
-            f_recs = pool.submit(self._session.get, recs_url, headers=headers, timeout=5)
+            f_recs = pool.submit(self._session.get, recs_base_url, headers=headers, timeout=5)
             camps_res = f_camps.result()
             recs_res = f_recs.result()
 
         total_camps = len(camps_res.json()) if camps_res.status_code == 200 and isinstance(camps_res.json(), list) else 0
         recs = recs_res.json() if recs_res.status_code == 200 and isinstance(recs_res.json(), list) else []
+        if len(recs) == 1000:
+            offset = 1000
+            while offset < 20000:
+                next_r = self._session.get(f"{recs_base_url}&limit=1000&offset={offset}", headers=headers, timeout=8)
+                if next_r.status_code != 200 or not isinstance(next_r.json(), list):
+                    break
+                batch = next_r.json()
+                recs.extend(batch)
+                if len(batch) < 1000:
+                    break
+                offset += 1000
         total_scanned = len(recs)
         to_check = sum(1 for r in recs if r.get("status") == "needs_review")
         reviewed = sum(1 for r in recs if r.get("status") in ("reviewed", "approved"))

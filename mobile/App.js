@@ -283,10 +283,17 @@ export default function App() {
     if (__DEV__) {
       return /^https?:\/\//i.test(trimmed);
     }
-    return (
-      trimmed === PROD_SERVER_URL ||
-      trimmed.startsWith(`${PROD_SERVER_URL}/`)
-    );
+    try {
+      const parsed = new URL(trimmed);
+      const prodOrigin = new URL(PROD_SERVER_URL).origin;
+      const curOrigin = currentUrl ? new URL(currentUrl).origin : prodOrigin;
+      return parsed.origin === prodOrigin || parsed.origin === curOrigin;
+    } catch (_) {
+      return (
+        trimmed === PROD_SERVER_URL ||
+        trimmed.startsWith(`${PROD_SERVER_URL}/`)
+      );
+    }
   };
 
   const handleMessage = (event) => {
@@ -441,13 +448,6 @@ export default function App() {
           userAgent="Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.120 Mobile Safari/537.36"
           cameraPermissionExpires={Date.now() + 3600000}
           onOpenFileChooser={() => true}
-          onFileDownload={({ nativeEvent }) => {
-            if (nativeEvent && nativeEvent.downloadUrl && isTrustedDownloadUrl(nativeEvent.downloadUrl)) {
-              Linking.openURL(nativeEvent.downloadUrl).catch((err) => {
-                console.warn('onFileDownload openURL failed:', err);
-              });
-            }
-          }}
           onShouldStartLoadWithRequest={(request) => {
             if (__DEV__) return true;
             const u = (request && request.url) || '';

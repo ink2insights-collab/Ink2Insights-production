@@ -14,7 +14,7 @@
  *       triggers the sync event so queue-draining can run.
  */
 
-const CACHE_VERSION = 'ink2i-v20261203_v94';
+const CACHE_VERSION = 'ink2i-v20261203_v95';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
@@ -25,6 +25,8 @@ const STATIC_ASSETS = [
   '/js/realtime.js',
   '/js/vendor/heic2any.min.js',
   '/css/styles.css',
+  '/logo.png',
+  '/doctor_hero.jpg',
   '/intro/intro.css',
   '/intro/intro.js',
   '/intro/intro-portrait.mp4',
@@ -108,10 +110,10 @@ self.addEventListener('fetch', (event) => {
       (async () => {
         try {
           const response = await fetch(request);
-          if (response && response.ok) {
+          if (response && response.ok && response.status !== 206 && response.type === 'basic') {
             const clone = response.clone();
             const cache = await caches.open(CACHE_VERSION);
-            await cache.put(request, clone);
+            await cache.put(request, clone).catch(() => { });
           }
           return response;
         } catch (fetchErr) {
@@ -156,14 +158,14 @@ self.addEventListener('fetch', (event) => {
         ) {
           if (url.pathname.endsWith('.mp4')) {
             fetch(request.url).then((fullRes) => {
-              if (fullRes.ok) {
-                caches.open(CACHE_VERSION).then((c) => c.put(request.url, fullRes));
+              if (fullRes.ok && fullRes.status !== 206) {
+                caches.open(CACHE_VERSION).then((c) => c.put(request.url, fullRes).catch(() => { })).catch(() => { });
               }
             }).catch(() => { });
-          } else if (response.ok && response.type === 'basic') {
+          } else if (response.ok && response.status !== 206 && response.type === 'basic') {
             const clone = response.clone();
             const c = await caches.open(CACHE_VERSION);
-            await c.put(request, clone);
+            await c.put(request, clone).catch(() => { });
           }
         }
         return response;

@@ -8,6 +8,7 @@ with zero hardcoded fake fallback percentages.
 import json
 import re
 from typing import Any, Dict, List, Optional
+from xml.sax.saxutils import escape as _xml_escape
 
 try:
     from .paediatric_screening import classify_paediatric
@@ -128,7 +129,11 @@ def compute_camp_analytics_from_rows(rows: List[Dict[str, Any]], camp_id: Option
 
         sr = _parse_structured_record(r.get("structured_record"))
         h_asmt = sr.get("health_assessment") if isinstance(sr.get("health_assessment"), dict) else {}
-        sys_ex = sr.get("systemic_examination") if isinstance(sr.get("systemic_examination"), dict) else {}
+        sys_ex = (
+            sr.get("systemic_examination")
+            if isinstance(sr.get("systemic_examination"), dict) and sr.get("systemic_examination")
+            else (sr.get("system_examination") if isinstance(sr.get("system_examination"), dict) else {})
+        )
         paed_g = sr.get("paediatric_growth") if isinstance(sr.get("paediatric_growth"), dict) else {}
         den = sr.get("dental") if isinstance(sr.get("dental"), dict) else {}
         vis = sr.get("vision") if isinstance(sr.get("vision"), dict) else {}
@@ -181,21 +186,25 @@ def compute_camp_analytics_from_rows(rows: List[Dict[str, Any]], camp_id: Option
             "bp": bp_v,
             "atr": atr_v,
             "dob": r.get("dob") or _extract_val((sr.get("personal_information") or {}).get("dob")),
-            "exam_date": _extract_val(h_asmt.get("examination_date")),
+            "exam_date": _extract_val(h_asmt.get("examination_date") or h_asmt.get("exam_date")),
         })
 
         # 1. BP classification (paediatric stage when available, else adult thresholds)
         bp_classified = False
         pbp = paed_res.get("paediatric_bp_classification") or {}
-        if is_paed and pbp.get("stage") in ("Normal", "Elevated", "Stage-1-HTN", "Stage-2-HTN"):
-            stage = pbp["stage"]
-            if stage == "Normal":
+        pbp_stage = pbp.get("stage")
+        if is_paed and pbp_stage in (
+            "Normal", "Elevated", "Elevated BP",
+            "Stage-1-HTN", "Stage 1 HTN",
+            "Stage-2-HTN", "Stage 2 HTN",
+        ):
+            if pbp_stage == "Normal":
                 bp_classes["Normal (<120/80)"] += 1
-            elif stage == "Elevated":
+            elif pbp_stage in ("Elevated", "Elevated BP"):
                 bp_classes["Elevated (120-129/<80)"] += 1
-            elif stage == "Stage-1-HTN":
+            elif pbp_stage in ("Stage-1-HTN", "Stage 1 HTN"):
                 bp_classes["Stage 1 (130-139/80-89)"] += 1
-            elif stage == "Stage-2-HTN":
+            elif pbp_stage in ("Stage-2-HTN", "Stage 2 HTN"):
                 bp_classes["Stage 2 (>=140/>=90)"] += 1
             bp_classified = True
         if not bp_classified and "/" in str(bp_v or ""):
@@ -224,14 +233,16 @@ def compute_camp_analytics_from_rows(rows: List[Dict[str, Any]], camp_id: Option
             bmi_m = re.search(r"\d+(?:\.\d+)?", raw_bmi)
             if bmi_m:
                 calc_bmi = float(bmi_m.group(0))
-        if is_paed and pbmi.get("category"):
+        if is_paed and pbmi.get("category") and pbmi.get("category") != "Unknown":
             cat = pbmi["category"]
             if cat in ("Severely Thin", "Moderately Thin"):
                 bmi_counts["underweight"] += 1
             elif cat in ("Overweight", "Obese"):
                 bmi_counts["overweight"] += 1
-            else:
+            elif cat in ("Normal", "Healthy"):
                 bmi_counts["normal"] += 1
+            else:
+                bmi_counts["unspecified"] += 1
         elif calc_bmi is not None and calc_bmi > 0:
             if calc_bmi < 18.5:
                 bmi_counts["underweight"] += 1
@@ -632,7 +643,7 @@ def generate_analytics_pdf_report(stats: Dict[str, Any], camp_name: str = "All O
     def _tbl(rows_kv: List[tuple], header_bg: str = "#0F172A") -> Table:
         data = [[Paragraph("Clinical Metric / Indicator", hdr_st), Paragraph("Value / Count", hdr_st)]]
         for k, v in rows_kv:
-            data.append([Paragraph(str(k), cell_st), Paragraph(str(v), cell_st)])
+            data.append([Paragraph(_xml_escape(str(k)), cell_st), Paragraph(_xml_escape(str(v)), cell_st)])
         t = Table(data, colWidths=[125 * mm, 52 * mm], repeatRows=1)
         t.setStyle(TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor(header_bg)),
@@ -664,7 +675,7 @@ def generate_analytics_pdf_report(stats: Dict[str, Any], camp_name: str = "All O
     gen_ts = datetime.now(timezone.utc).strftime("%d %b %Y %H:%M UTC")
     story = [
         Paragraph("INK 2 INSIGHT · CLINICAL ANALYTICS REPORT", title_st),
-        Paragraph(f"<b>Scope:</b> {camp_name} &nbsp;|&nbsp; <b>Generated:</b> {gen_ts}", sub_st),
+        Paragraph(f"<b>Scope:</b> {_xml_escape(str(camp_name))} &nbsp;|&nbsp; <b>Generated:</b> {gen_ts}", sub_st),
         Paragraph("1. Executive Summary & Demographics", sec_st),
         _tbl([
             ("Total Patients Screened", total),

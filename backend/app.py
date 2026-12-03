@@ -716,6 +716,26 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             400,
         )
 
+    def _parse_int_param(raw_val: Any, default: int, min_val: int = 1, max_val: Optional[int] = None):
+        """Parse integer request parameter cleanly, returning (val, None) or (default, 400 response)."""
+        if raw_val is None or (isinstance(raw_val, str) and not raw_val.strip()):
+            return default, None
+        try:
+            parsed = int(str(raw_val).strip())
+        except (ValueError, TypeError):
+            return default, (
+                jsonify({
+                    "error": "bad_request",
+                    "code": "INVALID_INTEGER_PARAM",
+                    "message": f"Expected integer parameter, got '{raw_val}'."
+                }),
+                400,
+            )
+        parsed = max(min_val, parsed)
+        if max_val is not None:
+            parsed = min(parsed, max_val)
+        return parsed, None
+
     def get_caller_community_role(comm_id: str) -> Optional[str]:
         """
         Resolve the caller's verified role within a specific community.
@@ -1396,7 +1416,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         if database.is_postgres_mode():
             from backend.services.postgres_service import postgres_service
             return jsonify(postgres_service.get_overall_stats(community_id=comm_id))
-        return jsonify(database.get_overall_stats(db_path))
+        return jsonify(database.get_overall_stats(db_path, community_id=comm_id))
 
     @app.route("/api/dashboard", methods=["GET"])
     def dashboard_aggregate():
@@ -1421,10 +1441,12 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         real_comms = [c for c in caller_comms if c not in _DEV_SLUGS]
         comm_id = real_comms[0] if real_comms else (next(iter(caller_comms)) if caller_comms else None)
 
-        records_limit = min(int(request.args.get("limit", 100)), 500)
+        records_limit, limit_err = _parse_int_param(request.args.get("limit"), 100, min_val=1, max_val=500)
+        if limit_err:
+            return limit_err
         scanned_by_filter = str(user_id) if user_role == "worker" else None
         is_pg = database.is_postgres_mode(db_path)
-        single_comm = comm_id if (len(caller_comms) == 1 and comm_id not in _DEV_SLUGS) else None
+        single_comm = real_comms[0] if len(real_comms) == 1 else (comm_id if len(caller_comms) == 1 and comm_id not in _DEV_SLUGS else None)
 
         def _load_camps_branch():
             if user_role == "worker" and user_id:
@@ -1524,7 +1546,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 "reviewed": sum(c.get("reviewed", 0) for c in local_camps) if has_local_camp_stats else sum(1 for r in final_recs if r.get("status") in ("reviewed", "approved")),
             }
             return jsonify({"camps": local_camps, "stats": stats_data, "records": final_recs}), 200
-        stats_data = database.get_overall_stats(db_path)
+        stats_data = database.get_overall_stats(db_path, community_id=single_comm)
         return jsonify({"camps": local_camps, "stats": stats_data, "records": local_recs[:records_limit]}), 200
 
     @app.route("/api/config/quality", methods=["GET"])
@@ -1685,11 +1707,11 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         except (ValueError, TypeError):
             expected = 100
             
-        date_str = data.get("date_str", "Today").strip() or "Today"
+        date_str = str(data.get("date_str") or "Today").strip() or "Today"
         location = data.get("location", "Chennai Health Camp")
-        target_group = (data.get("target_group") or "adult").strip().lower()
+        target_group = (data.get("target_group") or "paediatric").strip().lower()
         if target_group not in ("adult", "paediatric"):
-            target_group = "adult"
+            target_group = "paediatric"
 
         user_id = getattr(g, 'user_id', None)
         created_by_uuid = str(user_id) if is_valid_uuid(user_id) else None
@@ -1786,8 +1808,11 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 "error": f"A camp named '{name}' already exists in your organization. Please choose a unique name.",
                 "code": "DUPLICATE_CAMP_NAME"
             }), 409
-        expected = int(data.get("expected_records", 100))
-        date_str = data.get("date_str", "Today").strip() or "Today"
+        try:
+            expected = int(data.get("expected_records", existing.get("expected_records") or 100))
+        except (ValueError, TypeError):
+            expected = int(existing.get("expected_records") or 100)
+        date_str = str(data.get("date_str") or "Today").strip() or "Today"
         location = data.get("location")
         updated_camp = None
         if is_supabase_enabled():
@@ -2181,8 +2206,14 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         scanned_by = request.args.get("scanned_by")
         query = request.args.get("q")
         page_param = request.args.get("page")
-        page = int(page_param) if page_param and page_param.isdigit() else None
-        limit = min(int(request.args.get("limit", 20 if page else 500)), 5000)
+        page = None
+        if page_param is not None and str(page_param).strip() != "":
+            page, page_err = _parse_int_param(page_param, 1, min_val=1)
+            if page_err:
+                return page_err
+        limit, limit_err = _parse_int_param(request.args.get("limit"), 20 if page else 500, min_val=1, max_val=5000)
+        if limit_err:
+            return limit_err
 
         # Worker sees only records they created; Community admin sees records across community
         user_role = getattr(g, "user_role", None)
@@ -2317,7 +2348,9 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         if user_role not in ("community_admin", "worker"):
             return jsonify({"error": "forbidden", "message": "Authorized role required."}), 403
         status_filter = request.args.get("status")
-        limit = min(int(request.args.get("limit", 100)), 500)
+        limit, limit_err = _parse_int_param(request.args.get("limit"), 100, min_val=1, max_val=500)
+        if limit_err:
+            return limit_err
         recs = None
         if is_supabase_enabled():
             recs = supabase_service.list_paediatric_records(camp_id=camp_id, status=status_filter, limit=limit)
@@ -2344,7 +2377,9 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         if user_role not in ("community_admin", "worker"):
             return jsonify({"error": "forbidden", "message": "Authorized role required."}), 403
         status_filter = request.args.get("status")
-        limit = min(int(request.args.get("limit", 100)), 500)
+        limit, limit_err = _parse_int_param(request.args.get("limit"), 100, min_val=1, max_val=500)
+        if limit_err:
+            return limit_err
         recs = None
         if is_supabase_enabled():
             recs = supabase_service.list_adult_records(camp_id=camp_id, status=status_filter, limit=limit)
@@ -2944,6 +2979,9 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         payload.pop("scanned_by", None)
         current_user = getattr(g, 'current_user', {})
         reviewer = current_user.get("name") or payload.get("reviewed_by") or user_id
+        if database.is_postgres_mode(db_path):
+            from backend.services.postgres_service import postgres_service
+            reviewer = postgres_service.resolve_doctor_id(user_id) or postgres_service.resolve_doctor_id(current_user.get("email")) or reviewer
 
         try:
             if not database.is_postgres_mode(db_path) and is_supabase_enabled():
@@ -3022,6 +3060,10 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         current_user = getattr(g, 'current_user', {})
         doctor = current_user.get("name") or user_id
         org_id = rec_comm or 'demo_org'
+        if database.is_postgres_mode(db_path):
+            from backend.services.postgres_service import postgres_service
+            doctor = postgres_service.resolve_doctor_id(user_id) or postgres_service.resolve_doctor_id(current_user.get("email")) or doctor
+            org_id = postgres_service.resolve_billing_org(rec_comm) or rec_comm or 'demo_org'
 
         # Check for unresolved flags passed in payload
         unresolved_flags = payload.get("unresolved_flags") or payload.get("flags_unresolved")
@@ -3421,10 +3463,12 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             "settle": "settle",
             "confirmed-not-processed": "release",
             "release": "release",
+            "keep-held": "keep_held",
+            "keep_held": "keep_held",
         }
         decision = decision_map.get(raw_decision)
         if not decision:
-            return jsonify({"error": "bad_request", "code": "INVALID_DECISION", "message": "decision must be confirmed-processed/settle or confirmed-not-processed/release."}), 400
+            return jsonify({"error": "bad_request", "code": "INVALID_DECISION", "message": "decision must be confirmed-processed/settle, confirmed-not-processed/release, or keep_held."}), 400
 
         admin_user_id = str(getattr(g, "user_id", None) or "admin")
         if database.is_postgres_mode(db_path):
@@ -3432,13 +3476,19 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             org_id = postgres_service.resolve_billing_org(community_id)
             if not org_id:
                 return jsonify({"error": "forbidden", "code": "BILLING_ORG_UNMAPPED", "message": "Community has no billing organization mapping."}), 403
+            pg_decision_map = {
+                "settle": "bill_settled_no_record",
+                "release": "refund_release",
+                "keep_held": "keep_held",
+            }
+            pg_evidence = evidence_ref or f"admin_reconcile:{reservation_id}"
             status_out = postgres_service.reconcile_held_reservation(
                 reservation_id=reservation_id,
                 org_id=org_id,
                 admin_user_id=admin_user_id,
-                decision=decision,
+                decision=pg_decision_map[decision],
                 reason=reason,
-                evidence_ref=evidence_ref,
+                evidence_ref=pg_evidence,
             )
             return jsonify({"success": True, "decision": decision, "reconciled_by": admin_user_id, "status": status_out}), 200
 
@@ -4178,6 +4228,17 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             stats = database.get_camp_analytics(camp_id=None, db_path=db_path, community_ids=list(caller_comms))
         fmt = (request.args.get("format") or "pdf").strip().lower()
         safe_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", camp_name).strip("_") or "All_Camps"
+        audit_comm = (get_resource_community(camp) if cid and camp else None) or next(iter(caller_comms))
+        try:
+            perform_export_audit(
+                audit_comm,
+                "analytics_xlsx" if fmt == "xlsx" else "analytics_pdf",
+                {"camp_id": cid, "format": fmt},
+                int(stats.get("total_patients", 0) or 0),
+                cid,
+            )
+        except Exception:
+            pass
         if fmt == "xlsx":
             from backend.services.analytics_service import generate_analytics_excel_workbook
             xlsx_bytes = generate_analytics_excel_workbook(stats, camp_name=camp_name)
@@ -5031,6 +5092,27 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             pending_items = _fetch_pending()
             recs = _fetch_recs()
 
+        doc_names: Dict[str, str] = {}
+        try:
+            if pg_mode and is_supabase_enabled():
+                from backend.services.postgres_service import postgres_service
+                doc_names = postgres_service.get_doctor_names_map()
+            else:
+                with database.get_db_connection(db_path) as conn:
+                    for row in conn.cursor().execute("SELECT id, auth_id, email, full_name FROM doctors;").fetchall():
+                        nm = str(row["full_name"] or "").strip()
+                        if nm:
+                            if row["id"]: doc_names[str(row["id"])] = nm
+                            if row["auth_id"]: doc_names[str(row["auth_id"])] = nm
+                            if row["email"]: doc_names[str(row["email"]).lower()] = nm
+        except Exception:
+            doc_names = {}
+
+        for p_it in pending_items:
+            uid_p = str(p_it.get("user_id") or "")
+            if uid_p and not p_it.get("user_name"):
+                p_it["user_name"] = doc_names.get(uid_p) or doc_names.get(uid_p.lower()) or uid_p
+
         for r in recs:
             if r.get("status") == "needs_review":
                 needs_review_count += 1
@@ -5038,10 +5120,13 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             qwb = r.get("quality_warning_bypassed")
             has_qw = (isinstance(qwb, list) and len(qwb) > 0) or (isinstance(qwb, str) and qwb not in ("", "[]"))
             if qb in (1, True, "1", "true") or has_qw:
+                raw_scanner = str(r.get("scanned_by") or "").strip()
+                scanner_name = doc_names.get(raw_scanner) or doc_names.get(raw_scanner.lower()) or raw_scanner or "Worker"
                 quality_alerts.append({
                     "record_id": r.get("id"),
                     "person_name": r.get("person_name") or "Patient",
-                    "scanned_by": r.get("scanned_by") or "Worker",
+                    "scanned_by": scanner_name,
+                    "scanned_by_id": raw_scanner,
                     "created_at": r.get("created_at"),
                 })
 
@@ -6430,6 +6515,10 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         if request.method == "GET":
             if pg_mode and is_supabase_enabled():
                 try:
+                    from backend.services.postgres_service import postgres_service
+                    pg_prof = postgres_service.get_doctor_profile(str(auth_user_id)) or (postgres_service.get_doctor_profile(auth_email) if auth_email else None)
+                    if pg_prof:
+                        return jsonify(pg_prof)
                     s_prof = supabase_service.get_doctor_profile(str(auth_user_id)) or (supabase_service.get_doctor_profile(auth_email) if auth_email else None)
                     if s_prof:
                         return jsonify(s_prof)
@@ -7148,17 +7237,24 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         if explicit_org and explicit_org != "org_default" and not check_community_access(explicit_org):
             return jsonify({"error": "forbidden", "message": "Cross-organization access forbidden."}), 403
         org_id = explicit_org or "org_default"
+        page, page_err = _parse_int_param(request.args.get("page"), 1, min_val=1)
+        if page_err:
+            return page_err
+        limit, limit_err = _parse_int_param(request.args.get("limit"), 50, min_val=1, max_val=200)
+        if limit_err:
+            return limit_err
         if pg_mode:
             if not is_supabase_enabled():
                 return jsonify({"error": "Supabase Cloud is currently unavailable. Please check your connection and try again.", "code": "SUPABASE_UNAVAILABLE"}), 503
-            return jsonify({"entries": [], "total": 0, "page": 1, "limit": 50})
+            from backend.services.postgres_service import postgres_service
+            caller_comms = get_caller_communities()
+            real_comms = [c for c in caller_comms if c not in ("comm_demo", "comm_main_hub", "org_default", "comm_default")]
+            target_comm = explicit_org or (sorted(real_comms)[0] if real_comms else getattr(g, "org_id", None)) or "org_default"
+            pg_org_id = postgres_service.resolve_billing_org(target_comm) or target_comm
+            entries = postgres_service.get_usage_ledger(org_id=pg_org_id, limit=limit, offset=(page - 1) * limit) or []
+            return jsonify({"entries": entries, "rows": entries, "total": len(entries), "page": page, "limit": limit})
         from_date = request.args.get("from")
         to_date = request.args.get("to")
-        try:
-            page = int(request.args.get("page", 1))
-            limit = int(request.args.get("limit", 50))
-        except (ValueError, TypeError):
-            page, limit = 1, 50
 
         ledger_data = database.get_usage_ledger_paged(
             org_id=org_id,
@@ -7205,7 +7301,10 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         if not is_admin_request():
             return jsonify({"error": "forbidden", "message": "Admin authorization required to run reservation cleanup."}), 403
         data = request.get_json(silent=True) or {}
-        expiry_days = int(data.get("expiry_days") or request.args.get("expiry_days") or os.getenv("RESERVATION_EXPIRY_DAYS", "7"))
+        raw_expiry = data.get("expiry_days") or request.args.get("expiry_days") or os.getenv("RESERVATION_EXPIRY_DAYS", "7")
+        expiry_days, exp_err = _parse_int_param(raw_expiry, 7, min_val=1, max_val=3650)
+        if exp_err:
+            return exp_err
         released = database.release_expired_reservations(expiry_days=expiry_days, db_path=db_path)
         return jsonify({
             "success": True,
@@ -7363,7 +7462,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
 
         row_count = count_export_records(community_id=community_id, camp_id=camp_id, only_reviewed=only_reviewed, record_ids=record_ids, form_type=form_type)
         fmt = request.args.get("format", "xlsx").lower()
-        export_type = "comprehensive_csv" if fmt == "csv" else "comprehensive_excel"
+        export_type = "camp_excel" if camp_id else "community_excel"
         export_scope = {
             "camp_id": camp_id,
             "only_reviewed": only_reviewed,
@@ -7377,7 +7476,8 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 camp_id=camp_id,
                 only_reviewed=only_reviewed,
                 community_id=community_id,
-                org_id=community_id
+                org_id=community_id,
+                record_ids=record_ids
             )
             audit_ok, audit_err = perform_export_audit(community_id, export_type, export_scope, row_count, camp_id)
             if not audit_ok:
@@ -7596,7 +7696,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
 
         row_count = count_export_records(community_id=community_id, camp_id=camp_id, only_reviewed=False, record_ids=record_ids, form_type=form_type)
         fmt = request.args.get("format", "xlsx").lower()
-        export_type = "camp_csv" if fmt == "csv" else "camp_excel"
+        export_type = "camp_excel"
         export_scope = {
             "camp_id": camp_id,
             "form_type": form_type,
@@ -7605,7 +7705,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         }
 
         if fmt == "csv":
-            csv_data = record_service.generate_csv_export(camp_id=camp_id, only_reviewed=False, community_id=community_id)
+            csv_data = record_service.generate_csv_export(camp_id=camp_id, only_reviewed=False, community_id=community_id, record_ids=record_ids)
             audit_ok, audit_err = perform_export_audit(community_id, export_type, export_scope, row_count, camp_id)
             if not audit_ok:
                 return jsonify({

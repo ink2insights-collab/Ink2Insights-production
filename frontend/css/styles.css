@@ -2410,6 +2410,7 @@ textarea:focus {
 .live-dot-mini {
   width: 6px;
   height: 6px;
+  flex-shrink: 0;
   border-radius: 50%;
   background: #10B981;
   box-shadow: 0 0 6px #10B981;
@@ -3752,6 +3753,13 @@ button.ios-row:active,
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+#team-members-list .ios-row-sub {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  line-height: 1.35;
 }
 
 .ios-chevron {

@@ -87,10 +87,35 @@ def _clean_num_val(val):
         return None
     if isinstance(val, dict):
         val = val.get("value")
+    if isinstance(val, bool) or val is None or val == "":
+        return None
     try:
         return float(val)
     except (ValueError, TypeError):
+        m = re.search(r"-?\d+(?:\.\d+)?", str(val))
+        return float(m.group(0)) if m else None
+
+def _clean_int_val(val):
+    num = _clean_num_val(val)
+    return int(round(num)) if num is not None else None
+
+def _clean_date_val(val):
+    s = _clean_field_val(val)
+    if s is None:
         return None
+    txt = str(s).strip()
+    if not txt:
+        return None
+    max_yr = datetime.now(timezone.utc).year + 1
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%d/%m/%y", "%d-%m-%y", "%m/%d/%Y"):
+        try:
+            dt = datetime.strptime(txt, fmt)
+            if 1900 <= dt.year <= max_yr:
+                return dt.strftime("%Y-%m-%d")
+            return None
+        except ValueError:
+            continue
+    return None
 
 if hasattr(requests, "Session"):
     class _PooledSupabaseSession(requests.Session):
@@ -758,26 +783,26 @@ class SupabaseService:
             "id": rec_id,
             "camp_id": self._to_supabase_camp_uuid(record_data.get("camp_id")),
             "person_name": _clean_field_val(record_data.get("person_name") or p_info.get("full_name")) or "Unknown Child",
-            "age": str(_clean_field_val(record_data.get("age") or p_info.get("age")) or ""),
+            "age": _clean_int_val(record_data.get("age") if record_data.get("age") is not None else p_info.get("age")),
             "gender": _clean_field_val(record_data.get("gender") or p_info.get("gender")),
-            "height": str(_clean_field_val(record_data.get("height") or vitals.get("height_cm")) or ""),
-            "weight": str(_clean_field_val(record_data.get("weight") or vitals.get("weight_kg")) or ""),
-            "bmi": str(_clean_field_val(record_data.get("bmi") or paed.get("bmi")) or ""),
+            "height": _clean_num_val(record_data.get("height") if record_data.get("height") is not None else vitals.get("height_cm")),
+            "weight": _clean_num_val(record_data.get("weight") if record_data.get("weight") is not None else vitals.get("weight_kg")),
+            "bmi": _clean_num_val(record_data.get("bmi") if record_data.get("bmi") is not None else paed.get("bmi")),
             "bmi_centile": _clean_num_val(record_data.get("bmi_centile") or paed.get("bmi_centile")),
             "bmi_classification": _clean_field_val(record_data.get("bmi_classification") or paed.get("bmi_classification")),
-            "blood_pressure": _clean_field_val(record_data.get("blood_pressure") or vitals.get("bp")),
+            "blood_pressure": _clean_field_val(record_data.get("blood_pressure") or vitals.get("bp") or vitals.get("blood_pressure_mmhg")),
             "bp_percentile": _clean_num_val(record_data.get("bp_percentile") or paed.get("bp_percentile")),
             "bp_classification": _clean_field_val(record_data.get("bp_classification") or paed.get("bp_classification")),
-            "pulse": str(_clean_field_val(record_data.get("pulse") or vitals.get("pulse")) or ""),
+            "pulse": _clean_int_val(record_data.get("pulse") if record_data.get("pulse") is not None else (vitals.get("pulse") or vitals.get("pulse_bpm"))),
             "spinal_caliper_atr": _clean_num_val(record_data.get("spinal_caliper_atr") or paed.get("spinal_caliper_atr")),
-            "head_circumference": str(_clean_field_val(record_data.get("head_circumference") or vitals.get("head_circumference")) or ""),
-            "muac": str(_clean_field_val(record_data.get("muac") or vitals.get("muac")) or ""),
+            "head_circumference": _clean_num_val(record_data.get("head_circumference") or vitals.get("head_circumference")),
+            "muac": _clean_num_val(record_data.get("muac") or vitals.get("muac")),
             "screening_type": _clean_field_val(record_data.get("screening_type") or paed.get("screening_type")),
             "school_name": _clean_field_val(record_data.get("school_name") or p_info.get("institution") or p_info.get("school_college_name")),
             "class_and_section": _clean_field_val(record_data.get("class_and_section") or p_info.get("class_and_section")),
             "admission_id": _clean_field_val(record_data.get("admission_id") or p_info.get("admission_id")),
             "moc_doc_id": _clean_field_val(record_data.get("moc_doc_id") or p_info.get("moc_doc_id")),
-            "dob": _clean_field_val(record_data.get("dob") or p_info.get("dob")),
+            "dob": _clean_date_val(record_data.get("dob") or p_info.get("dob")),
             "blood_group": _clean_field_val(record_data.get("blood_group") or p_info.get("blood_group")),
             "community_id": self._to_supabase_comm_uuid(record_data.get("community_id")),
             "parent_guardian_name": _clean_field_val(record_data.get("parent_guardian_name") or p_info.get("parent_or_spouse")),
@@ -787,7 +812,7 @@ class SupabaseService:
             "missing_fields": _to_json_str(record_data.get("missing_fields"), "[]"),
             "uncertain_fields": _to_json_str(record_data.get("uncertain_fields"), "[]"),
             "paediatric_alerts": _to_json_str(record_data.get("paediatric_alerts") or record_data.get("screening_alerts"), "[]"),
-            "consent_given": int(record_data.get("consent_given") if record_data.get("consent_given") is not None else 1),
+            "consent_given": bool(record_data.get("consent_given")) if record_data.get("consent_given") is not None else True,
             "consent_signature": record_data.get("consent_signature"),
             "created_at": now,
             "updated_at": now
@@ -860,32 +885,51 @@ class SupabaseService:
             return cached
 
         try:
-            safe_limit = min(int(limit), 1000)
+            req_limit = max(1, int(limit))
             select_cols = (
                 "*,camps(name)" if include_structured
                 else "id,camp_id,person_name,age,gender,height,weight,blood_pressure,examination_details,referral_details,missing_fields,uncertain_fields,extraction_notes,status,page1_preview,page2_preview,reviewer_notes,reviewed_by,reviewed_at,scanned_by,community_id,target_group,is_paediatric,created_at,updated_at,camps(name)"
             )
-            params = [f"select={select_cols}", f"limit={safe_limit}", "order=created_at.desc"]
+            base_params = [f"select={select_cols}", "order=created_at.desc"]
             if sup_camp_id:
-                params.append(f"camp_id=eq.{sup_camp_id}")
+                base_params.append(f"camp_id=eq.{sup_camp_id}")
             if status:
-                params.append(f"status=eq.{status}")
+                base_params.append(f"status=eq.{status}")
             if community_id:
-                params.append(f"community_id=eq.{community_id}")
+                base_params.append(f"community_id=eq.{community_id}")
             if scanned_by:
-                params.append(f"scanned_by=eq.{scanned_by}")
+                base_params.append(f"scanned_by=eq.{scanned_by}")
             if query:
-                params.append(f"or=(person_name.ilike.*{query}*,id.ilike.*{query}*)")
+                base_params.append(f"or=(person_name.ilike.*{query}*,id.ilike.*{query}*)")
 
-            qs = "&".join(params)
-            res = self._session.get(
-                f"{self.url}/rest/v1/records?{qs}",
-                headers=self._headers(),
-                timeout=8
-            )
-            res.raise_for_status()
-            self._record_success()
-            rows = res.json()
+            if req_limit <= 1000:
+                qs = "&".join([*base_params, f"limit={req_limit}"])
+                res = self._session.get(
+                    f"{self.url}/rest/v1/records?{qs}",
+                    headers=self._headers(),
+                    timeout=8
+                )
+                res.raise_for_status()
+                self._record_success()
+                rows = res.json() or []
+            else:
+                rows = []
+                offset = 0
+                base_qs = "&".join(base_params)
+                while len(rows) < req_limit:
+                    batch_sz = min(1000, req_limit - len(rows))
+                    res = self._session.get(
+                        f"{self.url}/rest/v1/records?{base_qs}&limit={batch_sz}&offset={offset}",
+                        headers=self._headers(),
+                        timeout=10
+                    )
+                    res.raise_for_status()
+                    batch = res.json() or []
+                    rows.extend(batch)
+                    if len(batch) < batch_sz:
+                        break
+                    offset += batch_sz
+                self._record_success()
 
             results = []
             for r in rows:

@@ -458,7 +458,7 @@ export const api = {
     return _dedupeGet('/api/camps', () => request('/api/camps'));
   },
 
-  async createCamp(name, expectedRecords = 100, dateStr = 'Today', location = 'Chennai Health Camp', targetGroup = 'adult') {
+  async createCamp(name, expectedRecords = 100, dateStr = 'Today', location = 'Chennai Health Camp', targetGroup = 'paediatric') {
     return request('/api/camps', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -524,10 +524,19 @@ export const api = {
     });
   },
 
-  async getRecords(campId = null, status = null) {
+  async getRecords(campId = null, statusOrOpts = null, extraOpts = null) {
     const params = new URLSearchParams();
     if (campId) params.append('camp_id', campId);
+    let status = null;
+    let opts = extraOpts;
+    if (statusOrOpts && typeof statusOrOpts === 'object') {
+      opts = statusOrOpts;
+    } else if (typeof statusOrOpts === 'string' && statusOrOpts.trim()) {
+      status = statusOrOpts.trim();
+    }
     if (status) params.append('status', status);
+    if (opts && opts.limit) params.append('limit', String(opts.limit));
+    if (opts && opts.page) params.append('page', String(opts.page));
     const qs = params.toString() ? `?${params.toString()}` : '';
     return request(`/api/records${qs}`);
   },

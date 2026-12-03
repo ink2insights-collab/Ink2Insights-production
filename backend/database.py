@@ -1159,6 +1159,7 @@ def create_camp(
     **kwargs
 ) -> Dict[str, Any]:
     """Create a new camp and persist it."""
+    clean_date_str = str(date_str or "Today").strip() or "Today"
     clean_code = (camp_code or kwargs.get("camp_code") or "").strip().upper() or generate_unique_camp_code(db_path)
     if is_postgres_mode(db_path):
         from backend.services.postgres_service import postgres_service
@@ -1167,7 +1168,7 @@ def create_camp(
             "id": cid,
             "name": name.strip(),
             "expected_records": expected_records,
-            "date": date_str,
+            "date_str": clean_date_str,
             "location": location,
             "community_id": community_id,
             "target_group": target_group,
@@ -1273,6 +1274,17 @@ def ensure_camp_exists(
 
 def update_camp(camp_id: str, name: str, expected_records: int, date_str: str = "Today", location: Optional[str] = None, db_path: str = DEFAULT_DB_PATH) -> Optional[Dict[str, Any]]:
     """Update existing screening camp details."""
+    clean_date_str = str(date_str or "Today").strip() or "Today"
+    if is_postgres_mode(db_path):
+        from backend.services.postgres_service import postgres_service
+        patch_data: Dict[str, Any] = {
+            "name": name.strip(),
+            "expected_records": max(1, int(expected_records)),
+            "date_str": clean_date_str,
+        }
+        if location is not None:
+            patch_data["location"] = location
+        return postgres_service.update_camp(camp_id, patch_data)
     init_db(db_path)
     now = datetime.now(timezone.utc).isoformat()
     with get_db_connection(db_path) as conn:
@@ -1285,7 +1297,7 @@ def update_camp(camp_id: str, name: str, expected_records: int, date_str: str = 
                 location = COALESCE(?, location),
                 updated_at = ?
             WHERE id = ?;
-        """, (name.strip(), max(1, expected_records), date_str, location, now, camp_id))
+        """, (name.strip(), max(1, expected_records), clean_date_str, location, now, camp_id))
         conn.commit()
     return get_camp_by_id(camp_id, db_path)
 
@@ -2464,24 +2476,37 @@ def delete_record(record_id: str, db_path: str = DEFAULT_DB_PATH) -> bool:
         return postgres_service.delete_record(record_id)
     return erase_patient_record(record_id, db_path)
 
-def get_overall_stats(db_path: str = DEFAULT_DB_PATH) -> Dict[str, int]:
-    """Return system-wide totals directly from database queries."""
+def get_overall_stats(db_path: str = DEFAULT_DB_PATH, community_id: Optional[str] = None) -> Dict[str, int]:
+    """Return totals from database queries, scoped by community_id when supplied."""
     if is_postgres_mode(db_path):
         from backend.services.postgres_service import postgres_service
-        return postgres_service.get_overall_stats()
+        return postgres_service.get_overall_stats(community_id=community_id)
     init_db(db_path)
     with get_db_connection(db_path) as conn:
         cursor = conn.cursor()
-        cursor.execute("SELECT COUNT(*) AS total FROM camps;")
+        if community_id:
+            cursor.execute("SELECT COUNT(*) AS total FROM camps WHERE community_id = ?;", (community_id,))
+        else:
+            cursor.execute("SELECT COUNT(*) AS total FROM camps;")
         total_camps = cursor.fetchone()["total"]
-        
-        cursor.execute("""
-            SELECT 
-                COUNT(*) AS total_records,
-                SUM(CASE WHEN status = 'needs_review' THEN 1 ELSE 0 END) AS to_check,
-                SUM(CASE WHEN status IN ('reviewed', 'approved') THEN 1 ELSE 0 END) AS reviewed
-            FROM records;
-        """)
+
+        if community_id:
+            cursor.execute("""
+                SELECT 
+                    COUNT(*) AS total_records,
+                    SUM(CASE WHEN status = 'needs_review' THEN 1 ELSE 0 END) AS to_check,
+                    SUM(CASE WHEN status IN ('reviewed', 'approved') THEN 1 ELSE 0 END) AS reviewed
+                FROM records
+                WHERE community_id = ?;
+            """, (community_id,))
+        else:
+            cursor.execute("""
+                SELECT 
+                    COUNT(*) AS total_records,
+                    SUM(CASE WHEN status = 'needs_review' THEN 1 ELSE 0 END) AS to_check,
+                    SUM(CASE WHEN status IN ('reviewed', 'approved') THEN 1 ELSE 0 END) AS reviewed
+                FROM records;
+            """)
         rec_row = cursor.fetchone()
         return {
             "total_camps": total_camps,
@@ -4852,15 +4877,37 @@ def log_export_audit(
         from backend.services.supabase_service import supabase_service
         if os.getenv("DATABASE_BACKEND", "").strip().lower() != "sqlite" and supabase_service.is_configured():
             try:
-                from flask import g
-                user_email = getattr(g, "user_email", None) or (getattr(g, "current_user", {}).get("email") if isinstance(getattr(g, "current_user", None), dict) else None) or "admin@export.audit"
+                from flask import g, has_app_context
+                user_email = (
+                    (getattr(g, "user_email", None) or (getattr(g, "current_user", {}).get("email") if isinstance(getattr(g, "current_user", None), dict) else None))
+                    if has_app_context() else None
+                ) or "admin@export.audit"
+                # Map extended export types to valid DB CHECK constraint values
+                _EXP_TYPE_MAP = {
+                    "comprehensive_excel": "community_excel",
+                    "comprehensive_csv": "community_excel",
+                    "camp_csv": "camp_excel",
+                    "analytics_pdf": "community_excel" if not camp_id else "camp_excel",
+                    "analytics_xlsx": "community_excel" if not camp_id else "camp_excel",
+                }
+                pg_export_type = _EXP_TYPE_MAP.get(export_type, export_type)
+                if pg_export_type not in ("community_excel", "camp_excel", "paediatric_excel", "adult_excel"):
+                    pg_export_type = "camp_excel" if camp_id else "community_excel"
+                pg_camp_id = None if camp_id in (None, "", "camp_default", "00000000-0000-0000-0000-000000000001") else camp_id
+                pg_user_id = user_id
+                try:
+                    from backend.services.postgres_service import postgres_service
+                    if postgres_service.is_postgresql_mode():
+                        pg_user_id = postgres_service.resolve_doctor_id(user_id) or postgres_service.resolve_doctor_id(user_email) or user_id
+                except Exception:
+                    pass
                 payload = {
                     "id": entry_id,
                     "org_id": community_id,
-                    "camp_id": camp_id,
-                    "user_id": user_id,
+                    "camp_id": pg_camp_id,
+                    "user_id": pg_user_id,
                     "user_email": user_email,
-                    "export_type": export_type,
+                    "export_type": pg_export_type,
                     "record_count": row_count,
                     "ip_address": ip_address,
                     "exported_at": now

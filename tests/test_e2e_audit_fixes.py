@@ -421,6 +421,248 @@ def test_review_attributes_editable_for_worker_and_admin():
     assert "cursor = 'not-allowed'" not in js_src
 
 
+def test_paediatric_excel_highlighting_ignores_n_circled_n_and_negated_phrases_while_keeping_abnormal_bmi():
+    """Ensure normal N / N (circled) / negated phrases / '- are not red while abnormal BMI remains red."""
+    from backend.services.record_service import RecordService
+
+    fn = RecordService._is_paediatric_field_abnormal
+    assert fn("vital_signs_details", "N", {}, {}) is False
+    assert fn("gait_details", "N", {}, {}) is False
+    assert fn("gait_details", "N (circled)", {}, {}) is False
+    assert fn("sys_skin", "Normal, no active dermatological lesions (NAD)", {}, {}) is False
+    assert fn("specialist_referred_to", "'-", {}, {}) is False
+    assert fn("sys_skin", "Eczema rash", {}, {}) is True
+    assert fn("specialist_referred_to", "Dentist", {}, {}) is True
+    assert fn("bmi", "13.8", {"age": 9, "gender": "Female"}, {}) is True
+
+
+def test_clinical_date_year_bounds_and_zero_age_preservation():
+    """Ensure out-of-range OCR dates like 0002-12-01 are rejected and age=0 is preserved."""
+    from backend.services.paediatric_screening import parse_clinical_date, classify_paediatric
+    from backend.services.postgres_service import _coerce_iso_date
+
+    assert parse_clinical_date("0002-12-01") is None
+    assert _coerce_iso_date("0002-12-01") is None
+    assert _coerce_iso_date("2016-05-14") == "2016-05-14"
+
+    res = classify_paediatric({"age": 0, "gender": "Male"})
+    assert res["is_paediatric"] is True
+
+
+def test_analytics_paediatric_bp_stage_and_xml_escape_and_system_exam():
+    """Ensure analytics matches Stage 1 HTN/Elevated BP, handles system_examination, and escapes &/< in PDF."""
+    from backend.services.analytics_service import (
+        compute_camp_analytics_from_rows,
+        generate_analytics_pdf_report,
+    )
+
+    stats = compute_camp_analytics_from_rows([
+        {
+            "status": "reviewed",
+            "age": 8,
+            "gender": "Male",
+            "blood_pressure": "110/70",
+            "height": "125",
+            "weight": "25",
+            "structured_record": {
+                "system_examination": {
+                    "otoscope_right_ear": {"value": "Wax"},
+                    "otoscope_left_ear": {"value": "Normal"},
+                }
+            },
+        }
+    ], camp_id="camp_x")
+    assert stats["abnormal_bp_count"] == 1
+    assert stats["ear_screening"]["abnormal"] == 1
+
+    pdf_bytes = generate_analytics_pdf_report(stats, camp_name="St. Mary's & Girls <High> School")
+    assert pdf_bytes.startswith(b"%PDF-")
+
+
+def test_export_audit_mapping_and_pg_list_records_pagination(monkeypatch, tmp_path):
+    """Ensure export_audit_log maps export_type & camp_default, and PostgresService.list_records paginates >1000."""
+    from backend import database
+    from backend.services.postgres_service import PostgresService
+    from backend.services import supabase_service as sup_mod
+
+    monkeypatch.setenv("DATABASE_BACKEND", "postgresql")
+    captured = {}
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        captured["payload"] = json
+        resp = MagicMock()
+        resp.status_code = 201
+        resp.text = ""
+        return resp
+
+    monkeypatch.setattr(sup_mod.supabase_service, "url", "https://example.supabase.co")
+    monkeypatch.setattr(sup_mod.supabase_service, "is_configured", lambda: True)
+    monkeypatch.setattr(sup_mod.supabase_service, "_headers", lambda: {})
+    monkeypatch.setattr(sup_mod.supabase_service._session, "post", fake_post)
+
+    ok, err = database.log_export_audit(
+        community_id="comm_1",
+        user_id="doc_123",
+        export_type="comprehensive_excel",
+        export_scope={},
+        row_count=5,
+        camp_id="camp_default",
+        db_path=str(tmp_path / "unused.db"),
+    )
+    assert ok is True and err is None
+    assert captured["payload"]["export_type"] == "community_excel"
+    assert captured["payload"]["camp_id"] is None
+
+    svc = PostgresService(url="https://example.supabase.co", key="service-key")
+    calls = []
+
+    def fake_get(url, headers=None, timeout=None):
+        calls.append(url)
+        resp = MagicMock()
+        resp.status_code = 200
+        if "offset=0" in url:
+            resp.json.return_value = [{"id": f"r_{i}"} for i in range(1000)]
+        else:
+            resp.json.return_value = [{"id": f"r_{i}"} for i in range(1000, 1205)]
+        return resp
+
+    monkeypatch.setattr(svc._session, "get", fake_get)
+    rows = svc.list_records(community_id="comm_1", limit=1500)
+    assert len(rows) == 1205
+    assert len(calls) == 2
+
+
+def test_app_pg_reconcile_usage_ledger_and_bad_limit(monkeypatch, tmp_path):
+    """Ensure PG reconcile maps RPC decision, usage/ledger wires PG, and invalid limit returns 400."""
+    from backend import app as app_module
+    from backend.services.auth_service import create_access_token
+    from backend.services import postgres_service as pg_mod
+
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("JWT_SECRET", "e2e-audit-secret-key-at-least-32-bytes")
+    monkeypatch.setenv("DATABASE_BACKEND", "postgresql")
+    monkeypatch.setattr(pg_mod.postgres_service, "assert_healthy", lambda: None)
+
+    app = app_module.create_app(db_path=str(tmp_path / "pg.db"), database_backend="postgresql")
+    app.config["TESTING"] = True
+    app.config["SUPABASE_ENABLED"] = True
+    client = app.test_client()
+
+    tok = create_access_token(user_id="doc_adm1", role="community_admin", org_id="comm_t1", email="adm@t1.org")
+    monkeypatch.setattr(pg_mod.postgres_service, "get_doctor_by_email_or_auth", lambda x: {"id": "doc_adm1", "community_id": "comm_t1", "community_role": "community_admin"})
+    monkeypatch.setattr(pg_mod.postgres_service, "resolve_billing_org", lambda cid: "org_t1")
+    monkeypatch.setattr(app.supabase_service, "get_user_communities", lambda uid: [{"community_id": "comm_t1", "role": "community_admin", "status": "active"}])
+
+    reconcile_calls = []
+    monkeypatch.setattr(
+        pg_mod.postgres_service,
+        "reconcile_held_reservation",
+        lambda **kw: reconcile_calls.append(kw) or "bill_settled_no_record",
+    )
+    r_rec = client.post(
+        "/api/admin/reconcile-reservation",
+        json={"reservation_id": "res_1", "community_id": "comm_t1", "decision": "settle"},
+        headers={"Authorization": f"Bearer {tok}"},
+    )
+    assert r_rec.status_code == 200
+    assert r_rec.get_json()["decision"] == "settle"
+    assert reconcile_calls[0]["decision"] == "bill_settled_no_record"
+    assert reconcile_calls[0]["evidence_ref"] == "admin_reconcile:res_1"
+
+    monkeypatch.setattr(
+        pg_mod.postgres_service,
+        "get_usage_ledger",
+        lambda org_id, limit=50, offset=0: [{"id": "led_1", "org_id": org_id, "action": "reserve"}],
+    )
+    r_led = client.get("/api/usage/ledger?page=1&limit=10", headers={"Authorization": f"Bearer {tok}"})
+    assert r_led.status_code == 200
+    assert len(r_led.get_json()["entries"]) == 1
+
+    r_bad = client.get("/api/records?limit=notanumber", headers={"Authorization": f"Bearer {tok}"})
+    assert r_bad.status_code == 400
+
+
+def test_csv_export_filters_record_ids_and_resolves_doctor_names(monkeypatch, tmp_path):
+    """Ensure generate_csv_export respects record_ids and maps doctor IDs to full names."""
+    from backend import database
+    from backend.services.record_service import RecordService
+
+    db_file = str(tmp_path / "csv_test.db")
+    database.init_db(db_file)
+    database.get_or_create_doctor(email="asha@clinic.org", full_name="Dr. Asha", auth_id="wrk_asha", db_path=db_file)
+    camp = database.create_camp("School Camp", 10, camp_id="cmp_1", target_group="paediatric", db_path=db_file)
+    database.insert_record({"id": "rec_1", "camp_id": camp["id"], "person_name": "Child A", "scanned_by": "wrk_asha", "reviewed_by": "wrk_asha"}, db_path=db_file)
+    database.insert_record({"id": "rec_2", "camp_id": camp["id"], "person_name": "Child B", "scanned_by": "wrk_asha"}, db_path=db_file)
+
+    csv_text = RecordService(db_file).generate_csv_export(camp_id=camp["id"], record_ids=["rec_1"])
+    assert "Child A" in csv_text
+    assert "Child B" not in csv_text
+    assert "Dr. Asha" in csv_text
+
+
+def test_frontend_sw_and_mobile_integrity_contracts():
+    """Ensure frontend v95 contracts, toast export, no stale loadData, SW 206 guard, and RN single onFileDownload."""
+    base = os.path.join(os.path.dirname(__file__), "..")
+    with open(os.path.join(base, "frontend", "js", "app.js"), "r", encoding="utf-8") as f:
+        app_js = f.read()
+    with open(os.path.join(base, "frontend", "sw.js"), "r", encoding="utf-8") as f:
+        sw_js = f.read()
+    with open(os.path.join(base, "mobile", "App.js"), "r", encoding="utf-8") as f:
+        mob_js = f.read()
+
+    assert "loadData(" not in app_js
+    assert "\n  toast,\n" in app_js
+    assert "yr >= 1900 && yr <= maxYr" in app_js
+    assert "response.status !== 206" in sw_js
+    assert "CACHE_VERSION = 'ink2i-v20261203_v95'" in sw_js
+    assert mob_js.count("onFileDownload={") == 1
+
+
+def test_camp_post_defaults_paediatric_and_put_handles_bad_expected_records(tmp_path):
+    """Ensure POST /api/camps defaults to paediatric and PUT /api/camps ignores invalid expected_records."""
+    from backend.app import create_app
+    from backend import database
+    from backend.services.auth_service import create_access_token
+
+    db_file = str(tmp_path / "camp_defaults.db")
+    app = create_app(db_path=db_file)
+    app.config["TESTING"] = True
+    database.get_or_create_doctor(
+        email="admin_camp@test.org",
+        full_name="Dr Admin",
+        auth_id="doc_admin_camp",
+        community_id="comm_camp_test",
+        community_role="community_admin",
+        db_path=db_file,
+    )
+    tok = create_access_token(
+        user_id="doc_admin_camp",
+        role="community_admin",
+        org_id="comm_camp_test",
+        email="admin_camp@test.org",
+    )
+    with app.test_client() as client:
+        res_create = client.post(
+            "/api/camps",
+            headers={"Authorization": f"Bearer {tok}"},
+            json={"name": "Default Paed School Camp", "expected_records": 75, "community_id": "comm_camp_test"},
+        )
+        assert res_create.status_code == 201
+        created = res_create.get_json()
+        assert created["target_group"] == "paediatric"
+
+        res_put = client.put(
+            f"/api/camps/{created['id']}",
+            headers={"Authorization": f"Bearer {tok}"},
+            json={"name": "Default Paed School Camp", "expected_records": "not-a-number"},
+        )
+        assert res_put.status_code == 200
+        assert res_put.get_json()["expected_records"] == 75
+
+
+
+
+
 
 
 

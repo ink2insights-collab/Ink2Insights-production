@@ -254,12 +254,62 @@ class RecordService:
             raise RuntimeError(f"Failed to update record '{record_id}'.")
         return updated
 
+    def _resolve_doctor_names_map(self, records: Optional[List[Dict[str, Any]]] = None) -> Dict[str, str]:
+        """Resolve doctor/worker identifiers (id, auth_id, email) to human full names."""
+        doc_map: Dict[str, str] = {}
+        try:
+            if database.is_postgres_mode(self.db_path):
+                from backend.services.postgres_service import postgres_service
+                doc_map.update(postgres_service.get_doctor_names_map())
+            else:
+                with database.get_db_connection(self.db_path) as conn:
+                    cur = conn.cursor()
+                    cur.execute("SELECT id, auth_id, email, full_name FROM doctors;")
+                    for row in cur.fetchall():
+                        name = str(row["full_name"] or "").strip()
+                        email = str(row["email"] or "").strip().lower()
+                        if not name and email and "@" in email:
+                            name = email.split("@")[0]
+                        if not name:
+                            continue
+                        if row["id"]:
+                            doc_map[str(row["id"])] = name
+                        if row["auth_id"]:
+                            doc_map[str(row["auth_id"])] = name
+                        if email:
+                            doc_map[email] = name
+        except Exception:
+            pass
+        return doc_map
+
+    @staticmethod
+    def _display_actor(raw_val: Any, doc_map: Dict[str, str]) -> str:
+        s = str(raw_val or "").strip()
+        if not s:
+            return ""
+        return doc_map.get(s) or doc_map.get(s.lower()) or s
+
+    @staticmethod
+    def _unique_sheet_name(wb, raw_name: Any, fallback: str) -> str:
+        cleaned = re.sub(r'[:/\\?*\[\]]', '', str(raw_name or '')).strip(" '")[:31].strip()
+        base = cleaned or fallback
+        existing = set(getattr(wb, "sheetnames", {}).keys()) if hasattr(wb, "sheetnames") else set()
+        if base not in existing:
+            return base
+        for i in range(2, 50):
+            suffix = f" ({i})"
+            cand = f"{base[:31 - len(suffix)]}{suffix}"
+            if cand not in existing:
+                return cand
+        return fallback
+
     def generate_csv_export(
         self,
         camp_id: Optional[str] = None,
         only_reviewed: bool = False,
         community_id: Optional[str] = None,
-        org_id: Optional[str] = None
+        org_id: Optional[str] = None,
+        record_ids: Optional[List[str]] = None
     ) -> str:
         """Generate RFC 4180 compliant CSV of records with formula injection protection."""
         target_org = org_id or community_id
@@ -291,6 +341,11 @@ class RecordService:
         records = list(merged_map.values())
         if only_reviewed:
             records = [r for r in records if r.get("status") in ("reviewed", "approved")]
+        if record_ids and records:
+            rec_id_set = {str(x).strip() for x in record_ids if str(x).strip()}
+            records = [r for r in records if str(r.get("id")) in rec_id_set or str(r.get("record_id")) in rec_id_set]
+
+        doc_map = self._resolve_doctor_names_map(records)
 
         output = io.StringIO()
         writer = csv.writer(output, quoting=csv.QUOTE_MINIMAL, lineterminator="\r\n")
@@ -329,7 +384,13 @@ class RecordService:
             "Reviewed At",
             "Reviewer Notes",
             "Extraction Notes",
-            "Created At"
+            "Created At",
+            "Target Group",
+            "Class & Section",
+            "Spinal Caliper ATR (deg)",
+            "Paediatric BMI Staging",
+            "Paediatric BP Staging",
+            "Screening Doctor Name",
         ]
         writer.writerow(headers)
 
@@ -343,7 +404,9 @@ class RecordService:
             p_info = sr.get("personal_information") if isinstance(sr.get("personal_information"), dict) else {}
             m_hist = sr.get("medical_history") if isinstance(sr.get("medical_history"), dict) else {}
             h_asmt = sr.get("health_assessment") if isinstance(sr.get("health_assessment"), dict) else {}
-            vis = sr.get("vision") if isinstance(sr.get("vision"), dict) else {}
+            vis = sr.get("vision") if isinstance(sr.get("vision"), dict) else (sr.get("vision_assessment") if isinstance(sr.get("vision_assessment"), dict) else {})
+            paed_g = sr.get("paediatric_growth") if isinstance(sr.get("paediatric_growth"), dict) else {}
+            paed_scr = sr.get("paediatric_screening") if isinstance(sr.get("paediatric_screening"), dict) else {}
 
             def _get_f(obj, k):
                 val = obj.get(k)
@@ -357,26 +420,32 @@ class RecordService:
                     return val.get("details") or val.get("value")
                 return val
 
-            doc_id = _get_f(p_info, "doc_id")
+            doc_id = _get_f(p_info, "doc_id") or _get_f(p_info, "moc_doc_id")
             adm_id = _get_f(p_info, "admission_id")
-            school = _get_f(p_info, "school_college_name")
+            school = _get_f(p_info, "school_college_name") or _get_f(p_info, "school_name") or r.get("school_name")
             staff_student = _get_f(p_info, "staff_student_type")
-            dob = _get_f(p_info, "dob")
-            b_group = _get_f(p_info, "blood_group")
-            mobile = _get_f(p_info, "mobile_number")
-            address = _get_f(p_info, "address")
+            dob = _get_f(p_info, "dob") or r.get("dob")
+            b_group = _get_f(p_info, "blood_group") or r.get("blood_group")
+            mobile = _get_f(p_info, "mobile_number") or _get_f(p_info, "emergency_contact_phone")
+            address = _get_f(p_info, "address") or r.get("address")
 
-            pulse = _get_f(h_asmt, "pulse_bpm")
+            pulse = _get_f(h_asmt, "pulse_bpm") or _get_f(h_asmt, "pulse") or r.get("pulse")
             rbs = _get_f(h_asmt, "random_blood_sugar_mgdl")
-            waist = _get_f(h_asmt, "waist_circumference_cm")
+            waist = _get_f(h_asmt, "waist_circumference_cm") or _get_f(h_asmt, "waist_circumference")
 
-            allergies = _get_d(m_hist, "known_allergies")
-            surgery = _get_d(m_hist, "previous_surgery_hospitalization")
+            allergies = _get_d(m_hist, "known_allergies") or r.get("known_allergies")
+            surgery = _get_d(m_hist, "previous_surgery_hospitalization") or _get_d(m_hist, "past_surgery")
             activity = _get_d(m_hist, "physical_activity")
             social = _get_d(m_hist, "social_history")
 
-            va_right = _get_f(vis, "distant_vision_right")
-            va_left = _get_f(vis, "distant_vision_left")
+            va_right = _get_f(vis, "distant_vision_right") or _get_f(vis, "right_eye") or r.get("vision_distant_right")
+            va_left = _get_f(vis, "distant_vision_left") or _get_f(vis, "left_eye") or r.get("vision_distant_left")
+            class_sec = _get_f(p_info, "class_and_section") or r.get("class_and_section")
+            atr_val = r.get("spinal_caliper_atr") or _get_f(h_asmt, "spinal_caliper_atr") or _get_f(paed_g, "atr_degrees") or ((paed_scr.get("atr_classification") or {}).get("atr_value"))
+            bmi_cls = ((paed_scr.get("paediatric_bmi_classification") or {}).get("category")) or r.get("bmi_classification") or ""
+            bp_cls = ((paed_scr.get("paediatric_bp_classification") or {}).get("stage")) or r.get("bp_classification") or ""
+            doc_name_val = _get_f(h_asmt, "doctor_name") or self._display_actor(r.get("scanned_by"), doc_map)
+            rev_by_val = self._display_actor(r.get("reviewed_by"), doc_map)
 
             row = [
                 sanitize_csv_cell(r.get("id")),
@@ -408,11 +477,17 @@ class RecordService:
                 sanitize_csv_cell(r.get("examination_details")),
                 sanitize_csv_cell(r.get("referral_details")),
                 sanitize_csv_cell(r.get("status")),
-                sanitize_csv_cell(r.get("reviewed_by")),
+                sanitize_csv_cell(rev_by_val),
                 sanitize_csv_cell(r.get("reviewed_at")),
                 sanitize_csv_cell(r.get("reviewer_notes")),
                 sanitize_csv_cell(r.get("extraction_notes")),
                 sanitize_csv_cell(r.get("created_at")),
+                sanitize_csv_cell(r.get("target_group") or ("paediatric" if r.get("is_paediatric") else "adult")),
+                sanitize_csv_cell(class_sec),
+                sanitize_csv_cell(atr_val),
+                sanitize_csv_cell(bmi_cls),
+                sanitize_csv_cell(bp_cls),
+                sanitize_csv_cell(doc_name_val),
             ]
             writer.writerow(row)
 
@@ -865,6 +940,7 @@ class RecordService:
             return ""
 
         # ── Write rows ────────────────────────────────────────────────────────
+        doc_map = self._resolve_doctor_names_map(records)
         for row_idx, r in enumerate(records, start=1):
             row_fmt = cell_alt_fmt if row_idx % 2 == 0 else cell_fmt
             sr = r.get("structured_record") or {}
@@ -1002,7 +1078,7 @@ class RecordService:
                 # Operational
                 str(r.get("camp_id") or ""),
                 str(r.get("created_at") or ""),
-                str(r.get("reviewed_by") or ""),
+                self._display_actor(r.get("reviewed_by"), doc_map),
                 str(r.get("reviewed_at") or ""),
                 str(r.get("reviewer_notes") or ""),
                 str(r.get("extraction_notes") or ""),
@@ -1082,9 +1158,9 @@ class RecordService:
             ref_data     = stats.get("referral_breakdown", {})
             total_referrals = sum(v for k, v in ref_data.items() if k != "No Referral Required")
 
-            ws_camps.write_string(row_idx, 0,  camp_identifier, r_fmt)
-            ws_camps.write_string(row_idx, 1,  str(c.get("name")), r_fmt)
-            ws_camps.write_string(row_idx, 2,  str(c.get("date_str")), r_fmt)
+            ws_camps.write_string(row_idx, 0,  sanitize_csv_cell(camp_identifier), r_fmt)
+            ws_camps.write_string(row_idx, 1,  sanitize_csv_cell(c.get("name") or ""), r_fmt)
+            ws_camps.write_string(row_idx, 2,  sanitize_csv_cell(c.get("date_str") or ""), r_fmt)
             ws_camps.write_number(row_idx, 3,  int(c.get("expected_records") or 0), r_fmt)
             ws_camps.write_number(row_idx, 4,  int(c.get("total_scanned") or 0), r_fmt)
             ws_camps.write_number(row_idx, 5,  int(c.get("to_check") or 0), r_fmt)
@@ -1113,8 +1189,7 @@ class RecordService:
 
         sheet_name = "Patient Records"
         if camp_id and camps:
-            c_name = re.sub(r'[:/\\?*\[\]]', '', str(camps[0].get("name", "Records")))[:30].strip()
-            sheet_name = c_name or "Patient Records"
+            sheet_name = self._unique_sheet_name(wb, camps[0].get("name"), "Patient Records")
 
         ws = wb.add_worksheet(sheet_name)
         self._populate_adult_records_worksheet(wb, ws, records)
@@ -1322,16 +1397,21 @@ class RecordService:
             return True
 
         # 15. Paediatric Columns in Adult Sheet
-        elif col_name in ("Paediatric BMI Classification", "Paediatric BP Classification", "Adams Forward Bend Test ATR", "Paediatric Alerts"):
-            if col_name == "Paediatric BMI Classification" and val_str in ("Severely Thin", "Moderately Thin", "Overweight", "Obese"):
+        elif col_name in (
+            "Paediatric BMI Classification", "Paediatric BMI Staging",
+            "Paediatric BP Classification", "Paediatric BP Staging",
+            "Adams Forward Bend Test ATR", "ATR Caliper Angle",
+            "Paediatric Alerts", "Paediatric Screening Alerts",
+        ):
+            if col_name in ("Paediatric BMI Classification", "Paediatric BMI Staging") and val_str in ("Severely Thin", "Moderately Thin", "Overweight", "Obese"):
                 return True
-            if col_name == "Paediatric BP Classification" and val_str in ("Elevated", "Stage 1 HTN", "Stage 2 HTN", "Hypertension", "Prehypertension"):
+            if col_name in ("Paediatric BP Classification", "Paediatric BP Staging") and val_str in ("Elevated", "Elevated BP", "Stage 1 HTN", "Stage 2 HTN", "Hypertension", "Prehypertension"):
                 return True
-            if col_name == "Adams Forward Bend Test ATR":
+            if col_name in ("Adams Forward Bend Test ATR", "ATR Caliper Angle"):
                 nums = re.findall(r'[\d.]+', val_str)
                 if nums and float(nums[0]) >= 5.0:
                     return True
-            if col_name == "Paediatric Alerts" and val_str:
+            if col_name in ("Paediatric Alerts", "Paediatric Screening Alerts") and val_str:
                 return True
             return False
 
@@ -1351,10 +1431,26 @@ class RecordService:
         if val is None:
             return False
         val_str = str(val).strip()
-        if not val_str or val_str.lower() in ("none", "nil", "n/a", "na", "-", "--", "missing", "unassessed", "not assessed", "not recorded"):
+        clean_low = val_str.lstrip("'").strip().lower()
+        if not clean_low or clean_low in ("none", "nil", "n/a", "na", "-", "--", "missing", "unassessed", "not assessed", "not recorded"):
             return False
 
         low = val_str.lower()
+        norm_tokens = (
+            "normal", "nad", "wnl", "none", "nil", "no", "-", "--", "clear", "intact",
+            "healthy", "n", "n (circled)", "circled n", "normal (nad)", "no abnormality",
+            "no abnormalities"
+        )
+        # Remove negated findings (e.g. "no active dermatological lesions", "no discharge", "without murmur")
+        low_no_neg = re.sub(
+            r'\b(no(?:\s+active)?|without|absent|nil)\s+(?:[a-z]+\s+){0,2}'
+            r'(lesions?|rash|eczema|scabies|dermatitis|pityriasis|discharge|polyp|congestion|infection|'
+            r'tonsill\w*|wax|impaction|perforation|murmur[s]?|wheeze|rhonchi|crepitation[s]?|creps|'
+            r'tender\w*|organomegaly|hepatomegaly|splenomegaly|mass|abnormal\w*|lice|nits|alopecia|dandruff)\b',
+            '',
+            low,
+        )
+        low_no_neg = re.sub(r'\b(non-?tender|not\s+tender|no\s+added\s+sounds?)\b', '', low_no_neg)
 
         # 1. Measurements
         if col_key == "bmi":
@@ -1427,59 +1523,75 @@ class RecordService:
             return False
 
         elif col_key in ("vital_signs_details", "gait_details"):
-            if low not in ("normal", "nad", "wnl", "none", "nil", "no", "-", "--", "clear", "intact"):
-                return True
-            return False
+            if clean_low in norm_tokens or re.fullmatch(r'n\s*(\(\s*circled\s*\))?', clean_low):
+                return False
+            return True
 
         elif col_key in ("otoscope_right_ear", "otoscope_left_ear"):
-            if any(n in low for n in ("normal", "nad", "wnl", "intact", "clear", "healthy", "tm intact", "intact tm")):
-                if not any(k in low for k in ("wax", "csom", "aom", "dull", "retracted", "perforation", "discharge", "abnormal", "congestion", "infection", "impaction", "cerumen", "fluid", "others", "foreign")):
+            otoscope_abn = ("wax", "csom", "aom", "dull", "retracted", "perforation", "discharge", "abnormal", "congestion", "infection", "impaction", "cerumen", "fluid", "others", "foreign")
+            if clean_low in norm_tokens:
+                return False
+            if any(n in low_no_neg for n in ("normal", "nad", "wnl", "intact", "clear", "healthy", "tm intact", "intact tm")):
+                if not any(k in low_no_neg for k in otoscope_abn):
                     return False
-            if any(k in low for k in ("wax", "csom", "aom", "dull", "retracted", "perforation", "discharge", "abnormal", "congestion", "infection", "impaction", "cerumen", "fluid", "others", "foreign")):
+            if any(k in low_no_neg for k in otoscope_abn):
                 return True
-            if low not in ("normal", "nad", "wnl", "intact", "clear", "healthy", "not recorded", "none", "nil", "-", "--"):
+            if clean_low not in norm_tokens:
                 return True
             return False
 
         elif col_key == "sys_nose":
-            if any(n in low for n in ("normal", "nad", "wnl", "clear", "intact", "patent")):
-                if not any(k in low for k in ("dns", "deviated", "polyp", "discharge", "abnormal", "congestion", "rhinitis", "obstruction")):
+            nose_abn = ("dns", "deviated", "polyp", "discharge", "abnormal", "congestion", "rhinitis", "obstruction")
+            if clean_low in norm_tokens:
+                return False
+            if any(n in low_no_neg for n in ("normal", "nad", "wnl", "clear", "intact", "patent")):
+                if not any(k in low_no_neg for k in nose_abn):
                     return False
-            if any(k in low for k in ("dns", "deviated", "polyp", "discharge", "abnormal", "congestion", "rhinitis", "obstruction")):
+            if any(k in low_no_neg for k in nose_abn):
                 return True
             return False
 
         elif col_key == "sys_throat":
             throat_abn = ("congest", "enlarg", "grade", "erythem", "tonsill", "pharyng", "hypertroph", "exudat", "abnormal", "inflam", "red", "swollen", "infection")
-            if any(n in low for n in ("normal", "nad", "wnl", "clear", "healthy")):
-                if not any(k in low for k in throat_abn):
+            if clean_low in norm_tokens:
+                return False
+            if any(n in low_no_neg for n in ("normal", "nad", "wnl", "clear", "healthy")):
+                if not any(k in low_no_neg for k in throat_abn):
                     return False
-            if any(k in low for k in throat_abn):
+            if any(k in low_no_neg for k in throat_abn):
                 return True
             return False
 
         elif col_key == "sys_skin":
-            if any(n in low for n in ("normal", "nad", "wnl", "clear", "intact")):
-                if not any(k in low for k in ("pityriasis", "eczema", "scabies", "rash", "infection", "lesion", "abnormal", "hypopigmented", "dermatitis")):
+            skin_abn = ("pityriasis", "eczema", "scabies", "rash", "infection", "lesion", "abnormal", "hypopigmented", "dermatitis")
+            if clean_low in norm_tokens:
+                return False
+            if any(n in low_no_neg for n in ("normal", "nad", "wnl", "clear", "intact", "healthy")):
+                if not any(k in low_no_neg for k in skin_abn):
                     return False
-            if any(k in low for k in ("pityriasis", "eczema", "scabies", "rash", "infection", "lesion", "abnormal", "hypopigmented", "dermatitis")):
+            if any(k in low_no_neg for k in skin_abn):
                 return True
             return False
 
         elif col_key == "sys_hair":
-            if any(n in low for n in ("normal", "nad", "wnl", "clear", "healthy")):
-                if not any(k in low for k in ("pediculosis", "lice", "nits", "alopecia", "abnormal")):
+            hair_abn = ("pediculosis", "lice", "nits", "alopecia", "dandruff", "abnormal", "thinning")
+            if clean_low in norm_tokens:
+                return False
+            if any(n in low_no_neg for n in ("normal", "nad", "wnl", "clear", "healthy")):
+                if not any(k in low_no_neg for k in hair_abn):
                     return False
-            if any(k in low for k in ("pediculosis", "lice", "nits", "alopecia", "dandruff", "abnormal", "thinning")):
+            if any(k in low_no_neg for k in hair_abn):
                 return True
             return False
 
         elif col_key == "sys_other_systems":
-            low_cleaned = re.sub(r'\b(non-?tender|not\s+tender|no\s+organomegaly|no\s+hepatomegaly|no\s+splenomegaly|no\s+mass|no\s+murmur[s]?|no\s+added\s+sounds?)\b', '', low)
-            if any(n in low for n in ("normal", "nad", "wnl", "clear", "nil", "none", "unremarkable", "s1s2 heard", "no abnormality", "vesicular", "soft", "conscious", "oriented")):
-                if not any(k in low_cleaned for k in ("murmur", "wheeze", "rhonchi", "crepitation", "creps", "abnormal", "hepatomegaly", "splenomegaly", "mass", "tender", "organomegaly")):
+            sys_abn = ("murmur", "wheeze", "rhonchi", "crepitation", "creps", "abnormal", "hepatomegaly", "splenomegaly", "mass", "tender", "organomegaly")
+            if clean_low in norm_tokens:
+                return False
+            if any(n in low_no_neg for n in ("normal", "nad", "wnl", "clear", "nil", "none", "unremarkable", "s1s2 heard", "no abnormality", "vesicular", "soft", "conscious", "oriented")):
+                if not any(k in low_no_neg for k in sys_abn):
                     return False
-            if any(k in low_cleaned for k in ("murmur", "wheeze", "rhonchi", "crepitation", "creps", "abnormal", "hepatomegaly", "splenomegaly", "mass", "tender", "organomegaly")):
+            if any(k in low_no_neg for k in sys_abn):
                 return True
             return False
 
@@ -1523,7 +1635,7 @@ class RecordService:
 
         # 5. Referral
         elif col_key == "specialist_referred_to":
-            if low in ("none", "nil", "no", "no referral", "not required"):
+            if clean_low in ("none", "nil", "no", "no referral", "not required", "n", "n (circled)"):
                 return False
             return True
 
@@ -1654,6 +1766,7 @@ class RecordService:
             fmt = section_fmt if is_divider else header_fmt
             ws.write_string(0, col_idx, col_name, fmt)
 
+        doc_map = self._resolve_doctor_names_map(records)
         def _get_val(rec: Dict[str, Any], *paths: Any) -> str:
             sr = rec.get("structured_record") or {}
             if isinstance(sr, str):
@@ -1760,11 +1873,11 @@ class RecordService:
                 "dental_advice": _get_val(r, "dental_advice", ["dental_assessment", "dental_advice"], ["dental", "advice"]),
                 "doctor_advice": _get_val(r, "doctor_advice", ["referral", "doctor_advice"], ["health_assessment", "doctor_advice"]),
                 "specialist_referred_to": _get_val(r, "specialist_referred_to", "referral_specialist", ["referral", "specialist_referred_to"], ["referral", "specialist"], "referral_details"),
-                "doctor_name": _get_val(r, "doctor_name", "screening_doctor", ["health_assessment", "doctor_name"]) or (r.get("scanned_by") or ""),
+                "doctor_name": _get_val(r, "doctor_name", "screening_doctor", ["health_assessment", "doctor_name"]) or self._display_actor(r.get("scanned_by"), doc_map),
                 "doctor_signature": _get_val(r, "doctor_signature", ["health_assessment", "doctor_signature"], ["referral", "doctor_signature_present"]) or ("Present" if r.get("doctor_signature") else ""),
                 "status": r.get("status") or "needs_review",
                 "reviewer_notes": r.get("reviewer_notes") or "",
-                "reviewed_by": r.get("reviewed_by") or "",
+                "reviewed_by": self._display_actor(r.get("reviewed_by"), doc_map),
                 "reviewed_at": r.get("reviewed_at") or ""
             }
 
@@ -1893,22 +2006,73 @@ class RecordService:
             ws_summary.set_column(col_idx, col_idx, col_width)
             ws_summary.write_string(0, col_idx, col_name, header_fmt)
 
-        c_name = camp.get("name") if camp else "School Screening Camp"
-        c_date = camp.get("date_str") if camp else "Today"
+        c_name = (camp.get("name") if camp else None) or "School Screening Camp"
+        c_date = (camp.get("date_str") if camp else None) or "Today"
         total_scanned = len(records)
         needs_review = sum(1 for r in records if r.get("status") == "needs_review")
         reviewed = sum(1 for r in records if r.get("status") in ("reviewed", "approved"))
-        underweight = sum(1 for r in records if "underweight" in str(r.get("bmi_classification", "")).lower())
-        overweight = sum(1 for r in records if any(k in str(r.get("bmi_classification", "")).lower() for k in ("overweight", "obese")))
-        htn = sum(1 for r in records if any(k in str(r.get("bp_classification", "")).lower() for k in ("stage 1", "stage 2", "hypertension")))
-        scoliosis = sum(1 for r in records if any("scoliosis" in str(a).lower() for a in (r.get("paediatric_alerts") or [])))
-        caries = sum(1 for r in records if "caries" in str(r.get("dental_caries") or "").lower())
-        vision_issues = sum(
-            1 for r in records
-            if str(r.get("vision_distant_right") or "").strip().lower() not in ("", "none", "null", "6/6")
-            or str(r.get("vision_distant_left") or "").strip().lower() not in ("", "none", "null", "6/6")
-        )
-        consent_withheld = sum(1 for r in records if r.get("consent_given") is False)
+        underweight = 0
+        overweight = 0
+        htn = 0
+        scoliosis = 0
+        caries = 0
+        vision_issues = 0
+        consent_withheld = 0
+        abn_va_tokens = ("6/9", "6/12", "6/18", "6/24", "6/36", "6/60", "CF", "HM", "PL", "DEFECTIVE", "REDUCED", "ABNORMAL")
+        for r in records:
+            sr = r.get("structured_record") or {}
+            if isinstance(sr, str):
+                try:
+                    sr = json.loads(sr)
+                except Exception:
+                    sr = {}
+            ps = sr.get("paediatric_screening") if isinstance(sr.get("paediatric_screening"), dict) else {}
+            if not ps:
+                p_inf_s = sr.get("personal_information") if isinstance(sr.get("personal_information"), dict) else {}
+                h_asm_s = sr.get("health_assessment") if isinstance(sr.get("health_assessment"), dict) else {}
+                ps = classify_paediatric({
+                    "age": r.get("age") if r.get("age") is not None else p_inf_s.get("age"),
+                    "gender": r.get("gender") or p_inf_s.get("gender"),
+                    "height_cm": r.get("height") or h_asm_s.get("height_cm"),
+                    "weight_kg": r.get("weight") or h_asm_s.get("weight_kg"),
+                    "bp": r.get("blood_pressure") or h_asm_s.get("blood_pressure_mmhg"),
+                    "atr": r.get("spinal_caliper_atr") or h_asm_s.get("spinal_caliper_atr") or h_asm_s.get("atr_degrees"),
+                })
+            bmi_cls = str((ps.get("paediatric_bmi_classification") or {}).get("category") or r.get("bmi_classification") or r.get("paediatric_bmi_classification") or "").lower()
+            bp_cls = str((ps.get("paediatric_bp_classification") or {}).get("stage") or r.get("bp_classification") or r.get("paediatric_bp_classification") or "").lower()
+            alerts = ps.get("paediatric_alerts") or r.get("paediatric_alerts") or []
+            if "thin" in bmi_cls or "underweight" in bmi_cls:
+                underweight += 1
+            elif any(k in bmi_cls for k in ("overweight", "obese")):
+                overweight += 1
+            if any(k in bp_cls for k in ("stage 1", "stage-1", "stage 2", "stage-2", "hypertension")):
+                htn += 1
+            atr_flagged = bool((ps.get("atr_classification") or {}).get("alert_triggered"))
+            if atr_flagged or any("scoliosis" in str(a).lower() or "atr" in str(a).lower() for a in alerts):
+                scoliosis += 1
+            den = sr.get("dental_assessment") if isinstance(sr.get("dental_assessment"), dict) else (sr.get("dental") if isinstance(sr.get("dental"), dict) else {})
+            den_txt = " ".join([
+                str(r.get("dental_caries") or ""),
+                str((den.get("dental_abnormality") or {}).get("value") if isinstance(den.get("dental_abnormality"), dict) else (den.get("dental_abnormality") or den.get("abnormality") or "")),
+                str(r.get("examination_details") or ""),
+            ]).lower()
+            den_no_neg = re.sub(r"\b(no|without|nil|absent)\s+(dental\s+)?(caries|cavity|cavities)\b", "", den_txt)
+            if "caries" in den_no_neg or "cavity" in den_no_neg or "cavities" in den_no_neg:
+                caries += 1
+            vis = sr.get("vision_assessment") if isinstance(sr.get("vision_assessment"), dict) else (sr.get("vision") if isinstance(sr.get("vision"), dict) else {})
+            re_obj = vis.get("right_eye")
+            le_obj = vis.get("left_eye")
+            vr_struct = (re_obj.get("value") if isinstance(re_obj, dict) else re_obj) or vis.get("distant_vision_right")
+            vl_struct = (le_obj.get("value") if isinstance(le_obj, dict) else le_obj) or vis.get("distant_vision_left")
+            vr = str(r.get("vision_distant_right") or vr_struct or "").strip().upper()
+            vl = str(r.get("vision_distant_left") or vl_struct or "").strip().upper()
+            if any(t in vr or t in vl for t in abn_va_tokens):
+                vision_issues += 1
+            p_inf = sr.get("personal_information") if isinstance(sr.get("personal_information"), dict) else {}
+            cs_raw = p_inf.get("consent_screening")
+            cs_v = str(cs_raw.get("value") if isinstance(cs_raw, dict) else (cs_raw or "")).strip().lower()
+            if r.get("consent_given") is False or cs_v in ("no", "false", "denied", "withheld", "0"):
+                consent_withheld += 1
 
         sum_row = [
             sanitize_csv_cell(c_name),
@@ -1946,8 +2110,7 @@ class RecordService:
 
         sheet_name = "Paediatric Records"
         if camp:
-            c_name = re.sub(r'[:/\\?*\[\]]', '', str(camp.get("name", "School Records")))[:30].strip()
-            sheet_name = c_name or "Paediatric Records"
+            sheet_name = self._unique_sheet_name(wb, camp.get("name"), "Paediatric Records")
 
         ws = wb.add_worksheet(sheet_name)
         self._populate_paediatric_records_worksheet(wb, ws, records)

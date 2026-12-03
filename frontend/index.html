@@ -12,7 +12,7 @@
     href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Bricolage+Grotesque:wght@600;700;800&display=swap"
     rel="stylesheet">
   <link rel="icon" type="image/png" href="assets/logo.png">
-  <link rel="stylesheet" href="css/styles.css?v=20261119_v17_class_section_fix">
+  <link rel="stylesheet" href="css/styles.css?v=20261203_v95">
   <!-- Ink 2 Insight Full-Screen Brand Intro -->
   <link rel="stylesheet" href="intro/intro.css?v=20261110">
   <script src="intro/intro.js"></script>
@@ -3164,6 +3164,12 @@
         <label for="cd">Date / Camp Session</label>
         <input id="cd" placeholder="Today" value="Today">
 
+        <label for="cg">Screening Form Type</label>
+        <select id="cg">
+          <option value="paediatric" selected>Paediatric (School Health Screening)</option>
+          <option value="adult">Adult / General Health Screening</option>
+        </select>
+
         <p class="err" id="cerr"></p>
 
         <button class="btn" onclick="window.app.saveNewCamp()">Create Organization</button>
@@ -3711,7 +3717,7 @@
   </div>
 
   <!-- Main Application Logic Module (Cache-Busted) -->
-  <script type="module" src="js/app.js?v=20261203_v94"></script>
+  <script type="module" src="js/app.js?v=20261203_v95"></script>
 </body>
 
 </html>
