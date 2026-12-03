@@ -14,7 +14,7 @@
  *       triggers the sync event so queue-draining can run.
  */
 
-const CACHE_VERSION = 'ink2i-v20261202_v85_storage_and_guards';
+const CACHE_VERSION = 'ink2i-v20261203_v86';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
@@ -22,6 +22,8 @@ const STATIC_ASSETS = [
   '/js/api.js',
   '/js/scanner.js',
   '/js/offline-queue.js',
+  '/js/realtime.js',
+  '/js/vendor/heic2any.min.js',
   '/css/styles.css',
   '/intro/intro.css',
   '/intro/intro.js',
@@ -113,14 +115,20 @@ self.addEventListener('fetch', (event) => {
           }
           return response;
         } catch (fetchErr) {
-          const cached = (await caches.match(request)) || (await caches.match('/index.html')) || (await caches.match('/'));
-          if (cached) {
-            return cached;
+          const isHtmlRequest = request.mode === 'navigate' || url.pathname === '/' || url.pathname.endsWith('.html');
+          const cachedExact = (await caches.match(request)) || (await caches.match(request, { ignoreSearch: true }));
+          if (cachedExact) {
+            return cachedExact;
           }
-          return new Response('<!DOCTYPE html><html><body><h1>Application Offline</h1><p>Please check your connection and refresh.</p></body></html>', {
-            status: 503,
-            headers: { 'Content-Type': 'text/html' }
-          });
+          if (isHtmlRequest) {
+            const cachedShell = (await caches.match('/index.html')) || (await caches.match('/'));
+            if (cachedShell) return cachedShell;
+            return new Response('<!DOCTYPE html><html><body><h1>Application Offline</h1><p>Please check your connection and refresh.</p></body></html>', {
+              status: 503,
+              headers: { 'Content-Type': 'text/html' }
+            });
+          }
+          return new Response('', { status: 503, statusText: 'Offline Asset Unavailable' });
         }
       })()
     );

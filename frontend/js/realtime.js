@@ -209,7 +209,7 @@ class CampRealtimeManager {
       }
     }
 
-    if (event.event_id > this.lastEventId) {
+    if (!event.is_broadcast && event.event_id > this.lastEventId) {
       this.lastEventId = event.event_id;
     }
 
@@ -263,7 +263,8 @@ class CampRealtimeManager {
         type: 'broadcast',
         event: 'camp_update',
         payload: {
-          event_id: Date.now(),
+          event_id: `bc_${Date.now()}`,
+          is_broadcast: true,
           camp_id: targetCamp,
           community_id: targetComm,
           event_type: eventType,
@@ -347,6 +348,7 @@ class CampRealtimeManager {
       const chan = this.activeChannel;
       this.activeChannel = null;
       this.activeCampId = null;
+      this.isSubscribed = false;
       try {
         await this.supabaseClient.removeChannel(chan);
       } catch (err) {
@@ -355,6 +357,7 @@ class CampRealtimeManager {
     } else {
       this.activeChannel = null;
       this.activeCampId = null;
+      this.isSubscribed = false;
     }
   }
 

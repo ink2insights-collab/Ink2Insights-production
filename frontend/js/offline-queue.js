@@ -298,6 +298,7 @@ export class OfflineQueue {
       encryptJson(key, {
         campId: meta.campId || null,
         apiHeaders: meta.apiHeaders || {},
+        templateIds: meta.templateIds || null,
         page1Mime: page1Blob.type || 'image/jpeg',
         page2Mime: page2Blob.type || 'image/jpeg',
       }),
@@ -369,14 +370,14 @@ export class OfflineQueue {
           continue;
         }
 
-        // 3. Decrypt
+        // 3. Decrypt metadata first so MIME types are known before reconstructing blobs
         let page1Blob, page2Blob, meta;
         try {
           const key = this._key;
-          [page1Blob, page2Blob, meta] = await Promise.all([
+          meta = await decryptJson(key, entry.enc_meta);
+          [page1Blob, page2Blob] = await Promise.all([
             decryptToBlob(key, entry.enc_page1, (meta?.page1Mime) || 'image/jpeg'),
             decryptToBlob(key, entry.enc_page2, (meta?.page2Mime) || 'image/jpeg'),
-            decryptJson(key, entry.enc_meta),
           ]);
         } catch (decErr) {
           console.warn('[OfflineQueue] Decryption failed for entry', entry.id, decErr);

@@ -58,8 +58,8 @@ async function request(path, options = {}) {
           return request(path, { ...options, _retried: true, headers: { ...(options.headers || {}), Authorization: `Bearer ${newToken}` } });
         }
       }
-      if (res.status === 401 || (res.status === 403 && data && data.code === 'MISSING_TENANT_IDENTITY')) {
-        // Return to login screen on 401 Unauthorized or stale token lacking tenant identity
+      if (res.status === 401) {
+        // Return to login screen on 401 Unauthorized
         // BUT: Don't redirect if we're on landing page (unauthenticated is expected there)
         localStorage.removeItem('auth_token');
         localStorage.removeItem('supabase_access_token');
@@ -147,7 +147,7 @@ export async function refreshAuthSession() {
   if (_refreshInFlight) return _refreshInFlight;
   const currentToken = localStorage.getItem('auth_token');
   const refreshToken = localStorage.getItem('refresh_token');
-  if (!currentToken && !refreshToken) return null;
+  if (!refreshToken) return null;
 
   _refreshInFlight = (async () => {
     try {
@@ -157,7 +157,7 @@ export async function refreshAuthSession() {
           'Content-Type': 'application/json',
           ...(currentToken ? { 'Authorization': `Bearer ${currentToken.trim()}` } : {})
         },
-        body: JSON.stringify({ refresh_token: refreshToken || '' })
+        body: JSON.stringify({ refresh_token: refreshToken })
       });
       if (res.ok) {
         const data = await res.json();
@@ -187,9 +187,11 @@ export async function refreshAuthSession() {
   return _refreshInFlight;
 }
 
-// Refresh token periodically (every 10 minutes)
+// Refresh token periodically (every 10 minutes) only when a refresh_token is active
 if (typeof window !== 'undefined') {
-  setInterval(refreshAuthSession, 10 * 60 * 1000);
+  setInterval(() => {
+    if (localStorage.getItem('refresh_token')) refreshAuthSession();
+  }, 10 * 60 * 1000);
 }
 
 // In-flight GET deduplication + short /api/status cache to avoid duplicate network bursts
@@ -214,6 +216,12 @@ export const api = {
   clearReadCaches() {
     _statusCache = { ts: 0, data: null };
     _inflightGets.clear();
+    for (const url of blobUrlCache.values()) {
+      if (typeof url === 'string' && url.startsWith('blob:')) {
+        try { URL.revokeObjectURL(url); } catch (_) { }
+      }
+    }
+    blobUrlCache.clear();
   },
 
   async getStatus({ force = false, includeStats = false } = {}) {

@@ -1948,7 +1948,7 @@ def extract(
             lease_token=pg_lease_token,
             attempt_id=pg_attempt_id,
             attempt_no=1,
-            model=getattr(service, "primary_model", "claude-sonnet"),
+            model=getattr(service, "model", None) or getattr(service, "primary_model", "claude-sonnet"),
         )
         if not dispatched_ok:
             return {
@@ -1991,13 +1991,17 @@ def extract(
                 ext_kwargs["single_page_number"] = retake_page_num
                 ext_kwargs["prior_fields"] = kept_prior_fields
             extraction_res = service.extract_from_images(**ext_kwargs)
-        except TypeError:
-            extraction_res = service.extract_from_images(
-                student_form_bytes=student_form_bytes,
-                student_form_mime="image/jpeg",
-                health_assessment_bytes=health_assessment_bytes,
-                health_assessment_mime="image/jpeg"
-            )
+        except TypeError as type_err:
+            # Only retry without prompt/target_group when a legacy mock/service rejects those kwargs
+            if any(k in str(type_err) for k in ("unexpected keyword argument", "takes ", "positional argument")):
+                extraction_res = service.extract_from_images(
+                    student_form_bytes=student_form_bytes,
+                    student_form_mime="image/jpeg",
+                    health_assessment_bytes=health_assessment_bytes,
+                    health_assessment_mime="image/jpeg"
+                )
+            else:
+                raise
     except Exception as e:
         logger.error("AI extraction exception (%s) for req_id=%s", type(e).__name__, request_id)
         extraction_exc = e

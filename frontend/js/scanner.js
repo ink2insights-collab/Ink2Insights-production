@@ -508,7 +508,7 @@ export class DocumentScanner {
     });
   }
 
-  async handleFileUpload(file) {
+  async handleFileUpload(file, targetPageIndex = null) {
     if (!file) return;
 
     const validMimes = [
@@ -525,10 +525,12 @@ export class DocumentScanner {
       throw new Error('File size exceeds the 20 MB limit.');
     }
 
+    const pageIndex = (targetPageIndex === 0 || targetPageIndex === 1) ? targetPageIndex : this.currentPage;
+
     // Step B & C: Check quality on uploaded photo
     const quality = await assessImageQuality(file);
     const url = URL.createObjectURL(file);
-    this.setPageImage(this.currentPage, file, url, file.name);
+    this.setPageImage(pageIndex, file, url, file.name);
     return { blob: file, url, quality };
   }
 

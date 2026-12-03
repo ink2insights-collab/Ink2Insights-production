@@ -3,9 +3,9 @@
  * Connects the phone-first touch UI with Flask REST API & Vision AI.
  */
 
-import { api, offlineQueue, registerOfflineSupport, getFileBlobUrl, refreshAuthSession } from './api.js?v=20261202_v85';
-import { DocumentScanner, DEFAULT_QUALITY_FALLBACK, compressImageBlob } from './scanner.js?v=20261202_v85';
-import { realtimeManager } from './realtime.js?v=20261202_v85';
+import { api, offlineQueue, registerOfflineSupport, getFileBlobUrl, refreshAuthSession } from './api.js?v=20261203_v86';
+import { DocumentScanner, DEFAULT_QUALITY_FALLBACK, compressImageBlob } from './scanner.js?v=20261203_v86';
+import { realtimeManager } from './realtime.js?v=20261203_v86';
 
 
 // DOM Selector Utility
@@ -981,6 +981,17 @@ export async function register() {
 }
 
 export function logout() {
+  const prevToken = localStorage.getItem('auth_token');
+  if (prevToken) {
+    try {
+      fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${prevToken}` },
+        body: '{}',
+        keepalive: true,
+      }).catch(() => { });
+    } catch (_) { }
+  }
   realtimeManager.unsubscribe();
   if (typeof api.clearReadCaches === 'function') api.clearReadCaches();
   localStorage.removeItem('auth_token');
@@ -994,6 +1005,13 @@ export function logout() {
   localStorage.removeItem('clinic_community_name');
   localStorage.removeItem('clinic_community_id');
   localStorage.removeItem('clinic_community_role');
+  try {
+    Object.keys(localStorage).forEach((k) => {
+      if (k.startsWith('dashboard_cache_') || k.startsWith('i2i_dashboard_')) {
+        localStorage.removeItem(k);
+      }
+    });
+  } catch (_) { }
   if (window.supabaseClient?.auth) {
     try {
       window.supabaseClient.auth.signOut().catch(() => { });
@@ -1005,6 +1023,13 @@ export function logout() {
   state.doctorProfile = null;
   state.doctorName = 'Admin';
   state.role = 'doctor';
+  state.camps = [];
+  state.records = [];
+  state.stats = {};
+  state.activeRecord = null;
+  state.draftRecordId = null;
+  state.screenHistory = [];
+  state.notifications = [];
   updateDoctorDisplays();
   go('login');
   toast('Signed out of clinical portal.');
@@ -1739,7 +1764,14 @@ function updateDoctorDisplays() {
   const initial = doc.replace(/^Dr\.?\s*/i, '').charAt(0) || 'A';
 
   if (dName) dName.textContent = doc;
-  if (dAv) dAv.textContent = initial;
+  if (dAv) {
+    const letterEl = dAv.querySelector('span:first-child');
+    if (letterEl && !letterEl.classList.contains('avatar-status-dot')) {
+      letterEl.textContent = initial;
+    } else {
+      dAv.textContent = initial;
+    }
+  }
   if (sName) sName.textContent = doc;
   if (sEmail) sEmail.textContent = email;
   if (sAv) sAv.textContent = initial;
@@ -2491,9 +2523,10 @@ export function parseAuthCallbackParams(url) {
 
 export function handleAuthDeepLink(url) {
   if (!url || typeof url !== 'string') return;
-  // Strictly allow ink2insight://auth scheme, standard auth callbacks, or local origin callbacks with auth payload
+  // Strictly allow ink2insight://auth scheme, standard auth callbacks, or current/local origin callbacks with auth payload
   const isDeepLink = url.startsWith('ink2insight://auth') || url.includes('/auth/callback');
-  const isAllowedWeb = url.startsWith('http://127.0.0.1:5001') || url.startsWith('http://localhost:5001') || url.startsWith('http://localhost:3000');
+  const currentOrigin = (typeof window !== 'undefined' && window.location && window.location.origin) ? window.location.origin : '';
+  const isAllowedWeb = (currentOrigin && url.startsWith(currentOrigin)) || url.startsWith('http://127.0.0.1:5001') || url.startsWith('http://localhost:5001') || url.startsWith('http://localhost:3000');
   const hasAuthPayload = url.includes('access_token=') || url.includes('type=recovery') || url.includes('type=signup') || url.includes('error=');
   if (!isDeepLink && !(isAllowedWeb && hasAuthPayload)) {
     return;
@@ -2562,8 +2595,8 @@ export function handleAuthDeepLink(url) {
 window.handleAuthDeepLink = handleAuthDeepLink;
 
 export function handleHardwareBack() {
-  // 1. Close topmost open modal if any
-  const modals = Array.from(document.querySelectorAll('.modal'));
+  // 1. Close topmost open modal or overlay if any
+  const modals = Array.from(document.querySelectorAll('.modal, .ov:not(#extraction-loading-overlay)'));
   for (let i = modals.length - 1; i >= 0; i--) {
     const m = modals[i];
     if (m.classList.contains('on') || (m.style && m.style.display && m.style.display !== 'none')) {
@@ -3855,7 +3888,8 @@ export async function saveAndExtract() {
     if (ex.status === 422 && ex.data && ex.data.error === 'unreadable' && !state._qualityRetryAttempted) {
       state._qualityRetryAttempted = true;
       state.qualityBypassed = true;
-      saveAndExtract();
+      clearInterval(_extTimer);
+      await saveAndExtract();
       return;
     }
 
@@ -4259,7 +4293,7 @@ export function renderStaticReview(record) {
     } else if (gRaw.startsWith('o')) {
       $('rev-gender').value = 'Other';
     } else {
-      $('rev-gender').value = getVal(p_info, 'gender', record.gender || 'Male');
+      $('rev-gender').value = getVal(p_info, 'gender', record.gender || '');
     }
   }
   if ($('rev-blood-group')) $('rev-blood-group').value = getVal(p_info, 'blood_group', record.blood_group || '');
@@ -4413,8 +4447,6 @@ export function renderStaticReview(record) {
     } else if (/^normal$/i.test(rawAbd) || (/normal/i.test(rawAbd) && /nad/i.test(rawAbd)) || /^soft,?\s*non-?tender/i.test(rawAbd)) {
       rawAbd = 'Normal';
     }
-  } else {
-    rawAbd = 'Normal';
   }
   if ($('rev-sys-abdomen')) $('rev-sys-abdomen').value = rawAbd;
 
@@ -4428,8 +4460,6 @@ export function renderStaticReview(record) {
     } else if (/^normal$/i.test(rawCns) || (/normal/i.test(rawCns) && /nad/i.test(rawCns)) || /^conscious\s*(and|&)?\s*oriented/i.test(rawCns)) {
       rawCns = 'Normal';
     }
-  } else {
-    rawCns = 'Normal';
   }
   if ($('rev-sys-cns')) $('rev-sys-cns').value = rawCns;
 
@@ -5293,7 +5323,7 @@ export function evaluateAndApplyFieldHighlighting(record = null) {
 }
 
 export function attachReviewFieldEventListeners() {
-  const reviewScreen = $('review-screen');
+  const reviewScreen = $('review');
   if (reviewScreen && !reviewScreen._highlightListenersAttached) {
     reviewScreen._highlightListenersAttached = true;
     const handler = (e) => {
@@ -6169,17 +6199,22 @@ export async function approveAndSaveRecord() {
     const dynBP = $('dyn-field-blood_pressure_mmhg')?.value?.trim() || $('dyn-field-blood_pressure')?.value?.trim();
     const dynClassSec = $('dyn-field-class_and_section')?.value?.trim();
 
+    const fieldVal = (id, dynVal, fallback = '') => {
+      if (dynVal !== undefined && dynVal !== null && dynVal !== '') return dynVal;
+      const el = $(id);
+      return el ? el.value.trim() : (fallback ?? '');
+    };
     const updates = {
       id: state.activeRecord.id,
       camp_id: state.activeRecord.camp_id || 'camp_default',
       community_id: state.activeRecord.community_id || undefined,
-      person_name: dynName || $('rev-name')?.value.trim() || state.activeRecord.person_name,
-      age: dynAge || $('rev-age')?.value.trim() || state.activeRecord.age,
-      gender: dynGender || $('rev-gender')?.value.trim() || state.activeRecord.gender,
-      height: dynHeight || $('rev-height')?.value.trim() || state.activeRecord.height,
-      weight: dynWeight || $('rev-weight')?.value.trim() || state.activeRecord.weight,
+      person_name: fieldVal('rev-name', dynName, state.activeRecord.person_name),
+      age: fieldVal('rev-age', dynAge, state.activeRecord.age),
+      gender: fieldVal('rev-gender', dynGender, state.activeRecord.gender),
+      height: fieldVal('rev-height', dynHeight, state.activeRecord.height),
+      weight: fieldVal('rev-weight', dynWeight, state.activeRecord.weight),
       bmi: $('rev-bmi') ? $('rev-bmi').value.trim() : (state.activeRecord.bmi || ''),
-      blood_pressure: dynBP || $('rev-bp')?.value.trim() || state.activeRecord.blood_pressure,
+      blood_pressure: fieldVal('rev-bp', dynBP, state.activeRecord.blood_pressure),
       pulse: $('rev-pulse') ? $('rev-pulse').value.trim() : (state.activeRecord.pulse || ''),
       waist_circumference: $('rev-waist') ? $('rev-waist').value.trim() : (state.activeRecord.waist_circumference || ''),
       spinal_caliper_atr: $('rev-atr') ? $('rev-atr').value.trim() : (state.activeRecord.spinal_caliper_atr || ''),
@@ -6204,8 +6239,8 @@ export async function approveAndSaveRecord() {
       sys_other_systems: $('rev-sys-others') ? $('rev-sys-others').value.trim() : (state.activeRecord.sys_other_systems || ''),
       dental_abnormality: $('rev-dental-abnormality') ? $('rev-dental-abnormality').value.trim() : (state.activeRecord.dental_abnormality || ''),
       examination_details: (state.activeRecord?.examination_details && !state.activeRecord.examination_details.startsWith('BMI:')) ? state.activeRecord.examination_details : (state.activeRecord?.examination_details || 'Clinical screening recorded.'),
-      doctor_advice: $('rev-doctor-advice')?.value.trim() || state.activeRecord.doctor_advice || '',
-      referral_details: $('rev-referral')?.value.trim() || state.activeRecord.referral_details,
+      doctor_advice: $('rev-doctor-advice') ? $('rev-doctor-advice').value.trim() : (state.activeRecord.doctor_advice || ''),
+      referral_details: $('rev-referral') ? $('rev-referral').value.trim() : (state.activeRecord.referral_details || ''),
       reviewer_notes: $('rev-doctor-notes')?.value.trim() || 'Verified and approved.',
       structured_record: fullStructured,
       uncertain_fields: [],
@@ -6286,17 +6321,22 @@ export async function saveDraftReview() {
     const dynBP = $('dyn-field-blood_pressure_mmhg')?.value?.trim() || $('dyn-field-blood_pressure')?.value?.trim();
     const dynClassSec = $('dyn-field-class_and_section')?.value?.trim();
 
+    const draftVal = (id, dynVal, fallback = '') => {
+      if (dynVal !== undefined && dynVal !== null && dynVal !== '') return dynVal;
+      const el = $(id);
+      return el ? el.value.trim() : (fallback ?? '');
+    };
     const updates = {
       id: state.activeRecord.id,
       camp_id: state.activeRecord.camp_id || 'camp_default',
       community_id: state.activeRecord.community_id || undefined,
-      person_name: dynName || $('rev-name')?.value.trim() || state.activeRecord.person_name,
-      age: dynAge || $('rev-age')?.value.trim() || state.activeRecord.age,
-      gender: dynGender || $('rev-gender')?.value.trim() || state.activeRecord.gender,
-      height: dynHeight || $('rev-height')?.value.trim() || state.activeRecord.height,
-      weight: dynWeight || $('rev-weight')?.value.trim() || state.activeRecord.weight,
+      person_name: draftVal('rev-name', dynName, state.activeRecord.person_name),
+      age: draftVal('rev-age', dynAge, state.activeRecord.age),
+      gender: draftVal('rev-gender', dynGender, state.activeRecord.gender),
+      height: draftVal('rev-height', dynHeight, state.activeRecord.height),
+      weight: draftVal('rev-weight', dynWeight, state.activeRecord.weight),
       bmi: $('rev-bmi') ? $('rev-bmi').value.trim() : (state.activeRecord.bmi || ''),
-      blood_pressure: dynBP || $('rev-bp')?.value.trim() || state.activeRecord.blood_pressure,
+      blood_pressure: draftVal('rev-bp', dynBP, state.activeRecord.blood_pressure),
       pulse: $('rev-pulse') ? $('rev-pulse').value.trim() : (state.activeRecord.pulse || ''),
       waist_circumference: $('rev-waist') ? $('rev-waist').value.trim() : (state.activeRecord.waist_circumference || ''),
       spinal_caliper_atr: $('rev-atr') ? $('rev-atr').value.trim() : (state.activeRecord.spinal_caliper_atr || ''),
@@ -6321,8 +6361,8 @@ export async function saveDraftReview() {
       sys_other_systems: $('rev-sys-others') ? $('rev-sys-others').value.trim() : (state.activeRecord.sys_other_systems || ''),
       dental_abnormality: $('rev-dental-abnormality') ? $('rev-dental-abnormality').value.trim() : (state.activeRecord.dental_abnormality || ''),
       examination_details: (state.activeRecord?.examination_details && !state.activeRecord.examination_details.startsWith('BMI:')) ? state.activeRecord.examination_details : (state.activeRecord?.examination_details || 'Clinical screening recorded.'),
-      doctor_advice: $('rev-doctor-advice')?.value.trim() || state.activeRecord.doctor_advice || '',
-      referral_details: $('rev-referral')?.value.trim() || state.activeRecord.referral_details,
+      doctor_advice: $('rev-doctor-advice') ? $('rev-doctor-advice').value.trim() : (state.activeRecord.doctor_advice || ''),
+      referral_details: $('rev-referral') ? $('rev-referral').value.trim() : (state.activeRecord.referral_details || ''),
       reviewer_notes: $('rev-doctor-notes')?.value.trim() || 'Draft review saved.',
       structured_record: fullStructured,
       status: 'needs_review'
@@ -6936,7 +6976,7 @@ export async function renderExcelPreview(sheetName = currentExcelSheet) {
             👁️ Show All Records (${total})
           </button>
           ` : `
-          <button onclick="window.app.go('scan-flow')" class="btn primary sm" style="display:inline-flex;align-items:center;gap:6px;padding:8px 16px;font-size:12.5px;margin:0 auto;border-radius:8px;font-weight:600;">
+          <button onclick="window.app.go('scan')" class="btn primary sm" style="display:inline-flex;align-items:center;gap:6px;padding:8px 16px;font-size:12.5px;margin:0 auto;border-radius:8px;font-weight:600;">
             📸 Scan New Form
           </button>
           `}
@@ -7327,7 +7367,15 @@ export async function renderSettings() {
           if ($('team-modal-hub-sub')) $('team-modal-hub-sub').textContent = `${commName} · Share camp codes & view workers`;
 
           if ($('home-doctor-name')) $('home-doctor-name').textContent = name;
-          if ($('home-avatar')) $('home-avatar').textContent = pInitial.toUpperCase();
+          if ($('home-avatar')) {
+            const dAv = $('home-avatar');
+            const letterEl = dAv.querySelector('span:first-child');
+            if (letterEl && !letterEl.classList.contains('avatar-status-dot')) {
+              letterEl.textContent = pInitial.toUpperCase();
+            } else {
+              dAv.textContent = pInitial.toUpperCase();
+            }
+          }
         }
       } catch (pErr) {
         console.warn('Could not load doctor profile from API:', pErr);
@@ -8057,6 +8105,9 @@ export function initSignaturePad() {
   signatureCtx.lineCap = 'round';
   signatureCtx.lineJoin = 'round';
   signatureCtx.strokeStyle = '#D81B60';
+
+  if (canvas._sigInitialized) return;
+  canvas._sigInitialized = true;
 
   function getPos(e) {
     const cRect = canvas.getBoundingClientRect();

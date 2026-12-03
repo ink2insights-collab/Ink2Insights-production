@@ -1,0 +1,222 @@
+"""Regression tests for critical/high bugs identified and fixed during E2E audit."""
+
+import os
+import sys
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
+from backend import database
+from backend.app import create_app
+from backend.services.auth_service import create_access_token
+
+
+@pytest.fixture
+def audit_env(tmp_path, monkeypatch):
+    db_file = str(tmp_path / "audit_fixes.db")
+    monkeypatch.setenv("DATABASE_BACKEND", "sqlite")
+    monkeypatch.setenv("APP_ENV", "testing")
+    monkeypatch.setenv("DEMO_MODE", "0")
+    monkeypatch.setenv("JWT_SECRET", "audit_test_jwt_secret_key_that_is_very_long_123456")
+    monkeypatch.setenv("PRIVATE_UPLOAD_DIR", str(tmp_path / "private_uploads"))
+    os.makedirs(str(tmp_path / "private_uploads"), exist_ok=True)
+    database.init_db(db_file)
+    database.create_community(
+        name="Audit Alpha Clinic",
+        creator_name="Dr. Alpha",
+        creator_email="alpha@clinic.org",
+        code="COMM-ALPH1-TEST99",
+        community_id="comm_alpha",
+        db_path=db_file,
+    )
+    database.create_community(
+        name="Audit Beta Clinic",
+        creator_name="Dr. Beta",
+        creator_email="beta@clinic.org",
+        code="COMM-BETA1-TEST99",
+        community_id="comm_beta",
+        db_path=db_file,
+    )
+    database.create_camp(
+        name="Alpha Camp",
+        expected_records=10,
+        camp_id="camp_alpha",
+        community_id="comm_alpha",
+        camp_code="CAMP-ALPH1",
+        db_path=db_file,
+    )
+    database.create_camp(
+        name="Beta Camp",
+        expected_records=10,
+        camp_id="camp_beta",
+        community_id="comm_beta",
+        camp_code="CAMP-BETA1",
+        db_path=db_file,
+    )
+    with database.get_db_connection(db_file) as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO doctors (id, auth_id, email, full_name, community_id, community_role, is_active, created_at, updated_at)
+               VALUES ('doc_alpha', 'doc_alpha', 'alpha@clinic.org', 'Dr. Alpha', 'comm_alpha', 'community_admin', 1, '2026-12-01', '2026-12-01');"""
+        )
+        conn.commit()
+    app = create_app(db_path=db_file)
+    monkeypatch.setenv("APP_ENV", "production")
+    app.config["TESTING"] = True
+    app.config["SUPABASE_ENABLED"] = False
+    return app, app.test_client(), db_file
+
+
+def test_stats_denies_empty_caller_comms_and_cross_org(audit_env):
+    """Caller with no authorized community memberships must get 403 even with ?community_id=..."""
+    _, client, _ = audit_env
+    orphan_tok = create_access_token(
+        user_id="orphan_user_1",
+        role="community_admin",
+        email="orphan@nowhere.org",
+    )
+    res = client.get(
+        "/api/stats?community_id=comm_beta",
+        headers={"Authorization": f"Bearer {orphan_tok}"},
+    )
+    assert res.status_code == 403
+    assert res.get_json()["code"] == "MISSING_TENANT_IDENTITY"
+
+    alpha_tok = create_access_token(
+        user_id="doc_alpha",
+        role="community_admin",
+        org_id="comm_alpha",
+        email="alpha@clinic.org",
+    )
+    res_cross = client.get(
+        "/api/stats?community_id=comm_beta",
+        headers={"Authorization": f"Bearer {alpha_tok}"},
+    )
+    assert res_cross.status_code == 403
+
+
+def test_worker_join_blocks_passwordless_takeover_of_password_protected_worker(audit_env):
+    """Once a worker joins with a password, subsequent passwordless worker-join attempts must fail with 401."""
+    _, client, _ = audit_env
+    r1 = client.post(
+        "/api/auth/worker-join",
+        json={"camp_code": "CAMP-ALPH1", "worker_name": "Nurse Anita", "password": "StrongPass99!"},
+    )
+    assert r1.status_code == 200
+    assert r1.get_json()["has_password"] is True
+
+    # Attempt takeover without password
+    r2 = client.post(
+        "/api/auth/worker-join",
+        json={"camp_code": "CAMP-ALPH1", "worker_name": "Nurse Anita"},
+    )
+    assert r2.status_code == 401
+    assert r2.get_json()["code"] == "PASSWORD_REQUIRED"
+
+    # Attempt takeover with wrong password
+    r3 = client.post(
+        "/api/auth/worker-join",
+        json={"camp_code": "CAMP-ALPH1", "worker_name": "Nurse Anita", "password": "WrongPassword!"},
+    )
+    assert r3.status_code == 401
+    assert r3.get_json()["code"] == "INVALID_CREDENTIALS"
+
+    # Correct password succeeds
+    r4 = client.post(
+        "/api/auth/worker-join",
+        json={"camp_code": "CAMP-ALPH1", "worker_name": "Nurse Anita", "password": "StrongPass99!"},
+    )
+    assert r4.status_code == 200
+
+
+def test_worker_cannot_read_other_worker_segregated_records_or_referral_slip(audit_env):
+    """Workers in the same camp cannot access another worker's paediatric/adult record or referral slip."""
+    _, client, _ = audit_env
+    w1 = client.post("/api/auth/worker-join", json={"camp_code": "CAMP-ALPH1", "worker_name": "Worker One"}).get_json()
+    w2 = client.post("/api/auth/worker-join", json={"camp_code": "CAMP-ALPH1", "worker_name": "Worker Two"}).get_json()
+    tok1 = w1["token"]
+    tok2 = w2["token"]
+
+    rec_res = client.post(
+        "/api/records",
+        headers={"Authorization": f"Bearer {tok1}"},
+        json={
+            "camp_id": "camp_alpha",
+            "person_name": "Student A",
+            "age": "10",
+            "gender": "Female",
+            "target_group": "paediatric",
+            "is_paediatric": True,
+        },
+    )
+    assert rec_res.status_code == 201
+    rec_id = rec_res.get_json()["id"]
+
+    # Worker 2 gets 403 on single paediatric record and referral slip, and empty filtered camp list
+    assert client.get(f"/api/paediatric-records/{rec_id}", headers={"Authorization": f"Bearer {tok2}"}).status_code == 403
+    assert client.get(f"/api/records/{rec_id}/referral-slip", headers={"Authorization": f"Bearer {tok2}"}).status_code == 403
+    list_w2 = client.get("/api/camps/camp_alpha/paediatric-records", headers={"Authorization": f"Bearer {tok2}"})
+    assert list_w2.status_code == 200
+    assert list_w2.get_json() == []
+
+
+def test_ai_status_defaults_and_usage_cross_org_blocked(audit_env):
+    """Verify /api/ai/status updated defaults and /api/usage blocks explicit cross-org queries."""
+    _, client, _ = audit_env
+    alpha_tok = create_access_token(
+        user_id="doc_alpha",
+        role="community_admin",
+        org_id="comm_alpha",
+        email="alpha@clinic.org",
+    )
+    status_res = client.get("/api/ai/status", headers={"Authorization": f"Bearer {alpha_tok}"})
+    assert status_res.status_code == 200
+    params = status_res.get_json()["guardrail_parameters"]
+    assert params["image_max_edge_px"] == 1400
+    assert params["timeout_seconds"] == 75
+
+    assert client.get("/api/usage?org_id=comm_beta", headers={"Authorization": f"Bearer {alpha_tok}"}).status_code == 403
+    assert client.post(
+        "/api/admin/ai-pause",
+        headers={"Authorization": f"Bearer {alpha_tok}"},
+        json={"org_id": "comm_beta", "paused": True},
+    ).status_code == 403
+
+
+def test_ai_service_does_not_swallow_internal_typeerror(tmp_path, monkeypatch):
+    """Runtime TypeError inside extract_from_images should propagate, not re-call without prompt."""
+    import io
+    from PIL import Image
+    from backend.services.ai_service import extract
+
+    db_file = str(tmp_path / "ai_typeerr.db")
+    monkeypatch.setenv("DATABASE_BACKEND", "sqlite")
+    monkeypatch.setenv("APP_ENV", "development")
+    database.init_db(db_file)
+
+    # Build non-uniform tiny JPEG bytes so blank-page guard passes
+    img = Image.new("RGB", (64, 64), (255, 255, 255))
+    for x in range(10, 50):
+        img.putpixel((x, x), (0, 0, 0))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG")
+    sample_jpg = buf.getvalue()
+
+    mock_svc = MagicMock()
+    mock_svc.is_available.return_value = True
+    mock_svc.is_configured.return_value = True
+    mock_svc.provider = "claude"
+    mock_svc.extract_from_images.side_effect = TypeError("unsupported operand type(s) for +: 'NoneType' and 'int'")
+
+    with patch("backend.services.ai_service.resolve_ai_service", return_value=mock_svc):
+        res = extract(
+            sample_jpg,
+            sample_jpg,
+            camp_id="camp_default",
+            db_path=db_file,
+            template_ids=["tpl_paediatric_history_v9_3", "tpl_paediatric_exam_v9_4"],
+        )
+
+    assert res["success"] is False
+    assert mock_svc.extract_from_images.call_count == 1

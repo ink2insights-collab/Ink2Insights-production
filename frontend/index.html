@@ -36,22 +36,6 @@
       }
     };
   </script>
-  <script>
-    // Global skip hook for the intro splash. Resolve directly to a landing transition
-    // so the intro callback does not recurse back into itself.
-    window.finishSplash = function () {
-      const landing = document.getElementById('landing');
-      if (window.app && typeof window.app.go === 'function') {
-        window.app.go('landing');
-        return;
-      }
-      if (landing) {
-        document.querySelectorAll('.scr').forEach(s => {
-          s.classList.toggle('on', s.id === 'landing');
-        });
-      }
-    };
-  </script>
 </head>
 
 <body>
@@ -1630,6 +1614,7 @@
             <div>
               <label for="rev-gender">Gender</label>
               <select id="rev-gender" onchange="window.app.onVitalsChanged()">
+                <option value="">Select</option>
                 <option value="Male">Male</option>
                 <option value="Female">Female</option>
                 <option value="Other">Other</option>
@@ -2256,7 +2241,7 @@
           </button>
           <button type="button" class="btn ghost" id="review-back-dashboard-btn"
             style="border:1.5px solid var(--line);margin-top:10px;color:var(--ink);font-weight:700;"
-            onclick="window.app.go('home')">
+            onclick="window.app.goBack()">
             ← Back to Dashboard
           </button>
         </div>
@@ -3726,7 +3711,7 @@
   </div>
 
   <!-- Main Application Logic Module (Cache-Busted) -->
-  <script type="module" src="js/app.js?v=20261202_v85"></script>
+  <script type="module" src="js/app.js?v=20261203_v86"></script>
 </body>
 
 </html>

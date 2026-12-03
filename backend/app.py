@@ -412,7 +412,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 return None
 
         # Check short-lived signed export ticket (?ticket=...) so full JWTs are never exposed in export URLs
-        if (path.startswith("/api/export") or path == "/api/analytics/export" or (path.startswith("/api/camps/") and path.endswith("/export"))) and request.args.get("ticket"):
+        if (path.startswith("/api/export") or path == "/api/analytics/export" or (path.startswith("/api/camps/") and (path.endswith("/export") or path.endswith("/export/excel")))) and request.args.get("ticket"):
             try:
                 import jwt as pyjwt
                 try:
@@ -1156,19 +1156,33 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             rec = resolve_record(rec_id)
 
         if not rec:
-            # Fallback: check if any record in SQLite references this file via page1_preview or page2_preview
-            try:
-                with database.get_db_connection(db_path) as conn:
-                    cur = conn.cursor()
-                    cur.execute(
-                        "SELECT * FROM records WHERE page1_preview = ? OR page2_preview = ? OR page1_preview LIKE ? OR page2_preview LIKE ? LIMIT 1;",
-                        (f"/api/files/{file_id}", f"/api/files/{file_id}", f"%{file_id}%", f"%{file_id}%")
+            if pg_mode and is_supabase_enabled():
+                try:
+                    from backend.services.postgres_service import postgres_service, _hydrate_record
+                    f_ref = f"/api/files/{file_id}"
+                    r_pg = postgres_service._session.get(
+                        f"{postgres_service.supabase_url}/rest/v1/records?or=(page1_preview.ilike.*{file_id}*,page2_preview.ilike.*{file_id}*)&select=*&limit=1",
+                        headers=postgres_service._headers(),
+                        timeout=5,
                     )
-                    row = cur.fetchone()
-                    if row:
-                        rec = dict(row)
-            except Exception as e:
-                logger.debug("Failed querying record by file preview: %s", e)
+                    if r_pg.status_code == 200 and r_pg.json():
+                        rec = _hydrate_record(r_pg.json()[0])
+                except Exception as e:
+                    logger.debug("Failed querying PG record by file preview: %s", e)
+            else:
+                # Fallback: check if any record in SQLite references this file via page1_preview or page2_preview
+                try:
+                    with database.get_db_connection(db_path) as conn:
+                        cur = conn.cursor()
+                        cur.execute(
+                            "SELECT * FROM records WHERE page1_preview = ? OR page2_preview = ? OR page1_preview LIKE ? OR page2_preview LIKE ? LIMIT 1;",
+                            (f"/api/files/{file_id}", f"/api/files/{file_id}", f"%{file_id}%", f"%{file_id}%")
+                        )
+                        row = cur.fetchone()
+                        if row:
+                            rec = dict(row)
+                except Exception as e:
+                    logger.debug("Failed querying record by file preview: %s", e)
 
         if not rec:
             return jsonify({
@@ -1208,13 +1222,13 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             return auth_err
 
         storage_path = file_record["storage_path"]
+        orig_ext = os.path.splitext(file_record.get("original_filename") or storage_path)[1].lower() or ".jpg"
         if not os.path.exists(storage_path):
             # Re-hydrate ephemeral container disk from Supabase private Storage if previously backed up
             recovered_bytes = None
             if is_supabase_enabled():
-                ext = os.path.splitext(file_record.get("original_filename") or storage_path)[1].lower() or ".jpg"
                 org_part = file_comm or file_record.get("org_id") or "org_default"
-                recovered_bytes = supabase_service.download_storage_image(f"{org_part}/{file_id}{ext}")
+                recovered_bytes = supabase_service.download_storage_image(f"{org_part}/{file_id}{orig_ext}")
             if recovered_bytes:
                 try:
                     os.makedirs(os.path.dirname(storage_path), exist_ok=True)
@@ -1222,7 +1236,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                         rf.write(recovered_bytes)
                 except OSError:
                     import tempfile
-                    storage_path = os.path.join(tempfile.gettempdir(), f"{file_id}.jpg")
+                    storage_path = os.path.join(tempfile.gettempdir(), f"{file_id}{orig_ext}")
                     with open(storage_path, "wb") as rf:
                         rf.write(recovered_bytes)
             else:
@@ -1236,7 +1250,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             import pillow_heif
             is_heic = pillow_heif.is_supported(storage_path)
         except Exception:
-            ext = os.path.splitext(file_record.get("filename", ""))[1].lower()
+            ext = os.path.splitext(file_record.get("original_filename") or file_record.get("filename") or "")[1].lower()
             if ext in (".heic", ".heif") or file_record.get("mime_type") in ("image/heic", "image/heif"):
                 is_heic = True
 
@@ -1360,17 +1374,26 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
     @app.route("/api/stats", methods=["GET"])
     def stats():
         caller_comms = get_caller_communities()
+        if not caller_comms:
+            return jsonify({
+                "error": "forbidden",
+                "message": "Tenant identity required: caller has no authorized community memberships.",
+                "code": "MISSING_TENANT_IDENTITY"
+            }), 403
         req_comm = request.args.get("community_id") or request.headers.get("X-Community-ID")
-        if req_comm and (req_comm in caller_comms or not caller_comms):
+        if req_comm:
+            if req_comm not in caller_comms:
+                return jsonify({
+                    "error": "forbidden",
+                    "message": "Cross-organization access forbidden: community_id does not belong to caller organization."
+                }), 403
             comm_id = req_comm
         else:
             real_comms = [c for c in caller_comms if c not in ("comm_demo", "comm_main_hub", "org_default", "comm_default")]
             if real_comms:
                 comm_id = sorted(real_comms)[0]
-            elif caller_comms:
-                comm_id = next(iter(caller_comms))
             else:
-                comm_id = None
+                comm_id = next(iter(caller_comms))
         if database.is_postgres_mode():
             from backend.services.postgres_service import postgres_service
             return jsonify(postgres_service.get_overall_stats(community_id=comm_id))
@@ -1480,11 +1503,12 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                             merged_recs[lid] = lr
                 final_recs = list(merged_recs.values())[:records_limit]
 
+                has_camp_stats = bool(final_camps) and any(c.get("total_scanned") is not None for c in final_camps)
                 stats_out = {
                     "total_camps": len(final_camps),
-                    "total_scanned": sum(c.get("total_scanned", 0) for c in final_camps) if final_camps else len(final_recs),
-                    "to_check": sum(c.get("to_check", 0) for c in final_camps) if final_camps else sum(1 for r in final_recs if r.get("status") == "needs_review"),
-                    "reviewed": sum(c.get("reviewed", 0) for c in final_camps) if final_camps else sum(1 for r in final_recs if r.get("status") in ("reviewed", "approved")),
+                    "total_scanned": sum(c.get("total_scanned", 0) for c in final_camps) if has_camp_stats else len(final_recs),
+                    "to_check": sum(c.get("to_check", 0) for c in final_camps) if has_camp_stats else sum(1 for r in final_recs if r.get("status") == "needs_review"),
+                    "reviewed": sum(c.get("reviewed", 0) for c in final_camps) if has_camp_stats else sum(1 for r in final_recs if r.get("status") in ("reviewed", "approved")),
                 }
                 return jsonify({"camps": final_camps, "stats": stats_out, "records": final_recs}), 200
             except Exception as e:
@@ -1493,11 +1517,12 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         # Direct local/PG path: derive stats directly from camps without extra full-table DB round-trip
         if is_pg:
             final_recs = local_recs[:records_limit]
+            has_local_camp_stats = bool(local_camps) and any(c.get("total_scanned") is not None for c in local_camps)
             stats_data = {
                 "total_camps": len(local_camps),
-                "total_scanned": sum(c.get("total_scanned", 0) for c in local_camps) if local_camps else len(final_recs),
-                "to_check": sum(c.get("to_check", 0) for c in local_camps) if local_camps else sum(1 for r in final_recs if r.get("status") == "needs_review"),
-                "reviewed": sum(c.get("reviewed", 0) for c in local_camps) if local_camps else sum(1 for r in final_recs if r.get("status") in ("reviewed", "approved")),
+                "total_scanned": sum(c.get("total_scanned", 0) for c in local_camps) if has_local_camp_stats else len(final_recs),
+                "to_check": sum(c.get("to_check", 0) for c in local_camps) if has_local_camp_stats else sum(1 for r in final_recs if r.get("status") == "needs_review"),
+                "reviewed": sum(c.get("reviewed", 0) for c in local_camps) if has_local_camp_stats else sum(1 for r in final_recs if r.get("status") in ("reviewed", "approved")),
             }
             return jsonify({"camps": local_camps, "stats": stats_data, "records": final_recs}), 200
         stats_data = database.get_overall_stats(db_path)
@@ -2163,8 +2188,6 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         # Worker sees only records they created; Community admin sees records across community
         user_role = getattr(g, "user_role", None)
         user_id = getattr(g, "user_id", None)
-        if str(user_id) == "signed_url" and user_role == "authenticated" and getattr(g, "org_id", None):
-            return None
 
         if user_role not in ("community_admin", "worker"):
             return jsonify({
@@ -2280,6 +2303,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
 
     @app.route("/api/camps/<camp_id>/paediatric-records", methods=["GET"])
     def list_camp_paediatric_records(camp_id):
+        from flask import g
         camp = resolve_camp(camp_id)
         if not camp:
             return jsonify({"error": "Camp not found"}), 404
@@ -2289,17 +2313,24 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 "error": "forbidden",
                 "message": "Cross-organization access forbidden: camp does not belong to caller organization."
             }), 403
+        user_role = getattr(g, "user_role", None)
+        user_id = getattr(g, "user_id", None)
+        if user_role not in ("community_admin", "worker"):
+            return jsonify({"error": "forbidden", "message": "Authorized role required."}), 403
         status_filter = request.args.get("status")
         limit = min(int(request.args.get("limit", 100)), 500)
+        recs = None
         if is_supabase_enabled():
             recs = supabase_service.list_paediatric_records(camp_id=camp_id, status=status_filter, limit=limit)
-            if recs is not None:
-                return jsonify(recs)
-        recs = database.list_paediatric_records(camp_id=camp_id, status=status_filter, limit=limit, db_path=db_path)
+        if recs is None:
+            recs = database.list_paediatric_records(camp_id=camp_id, status=status_filter, limit=limit, db_path=db_path)
+        if user_role == "worker":
+            recs = [r for r in (recs or []) if r.get("scanned_by") == user_id]
         return jsonify(recs)
 
     @app.route("/api/camps/<camp_id>/adult-records", methods=["GET"])
     def list_camp_adult_records(camp_id):
+        from flask import g
         camp = resolve_camp(camp_id)
         if not camp:
             return jsonify({"error": "Camp not found"}), 404
@@ -2309,17 +2340,24 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 "error": "forbidden",
                 "message": "Cross-organization access forbidden: camp does not belong to caller organization."
             }), 403
+        user_role = getattr(g, "user_role", None)
+        user_id = getattr(g, "user_id", None)
+        if user_role not in ("community_admin", "worker"):
+            return jsonify({"error": "forbidden", "message": "Authorized role required."}), 403
         status_filter = request.args.get("status")
         limit = min(int(request.args.get("limit", 100)), 500)
+        recs = None
         if is_supabase_enabled():
             recs = supabase_service.list_adult_records(camp_id=camp_id, status=status_filter, limit=limit)
-            if recs is not None:
-                return jsonify(recs)
-        recs = database.list_adult_records(camp_id=camp_id, status=status_filter, limit=limit, db_path=db_path)
+        if recs is None:
+            recs = database.list_adult_records(camp_id=camp_id, status=status_filter, limit=limit, db_path=db_path)
+        if user_role == "worker":
+            recs = [r for r in (recs or []) if r.get("scanned_by") == user_id]
         return jsonify(recs)
 
     @app.route("/api/paediatric-records/<record_id>", methods=["GET"])
     def get_paediatric_record(record_id):
+        from flask import g
         rec = None
         if is_supabase_enabled():
             rec = supabase_service.get_paediatric_record_by_id(record_id)
@@ -2333,6 +2371,12 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 "error": "forbidden",
                 "message": "Cross-organization access forbidden: record does not belong to caller organization."
             }), 403
+        user_role = getattr(g, "user_role", None)
+        user_id = getattr(g, "user_id", None)
+        if user_role not in ("community_admin", "worker"):
+            return jsonify({"error": "forbidden", "message": "Authorized role required."}), 403
+        if user_role == "worker" and rec.get("scanned_by") != user_id:
+            return jsonify({"error": "forbidden", "message": "Access denied: workers can only view their own records."}), 403
         if isinstance(rec.get("structured_record"), dict) and isinstance(rec["structured_record"].get("paediatric_screening"), dict):
             rec["paediatric_screening"] = rec["structured_record"]["paediatric_screening"]
 
@@ -2340,6 +2384,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
 
     @app.route("/api/adult-records/<record_id>", methods=["GET"])
     def get_adult_record(record_id):
+        from flask import g
         rec = None
         if is_supabase_enabled():
             rec = supabase_service.get_adult_record_by_id(record_id)
@@ -2353,6 +2398,12 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 "error": "forbidden",
                 "message": "Cross-organization access forbidden: record does not belong to caller organization."
             }), 403
+        user_role = getattr(g, "user_role", None)
+        user_id = getattr(g, "user_id", None)
+        if user_role not in ("community_admin", "worker"):
+            return jsonify({"error": "forbidden", "message": "Authorized role required."}), 403
+        if user_role == "worker" and rec.get("scanned_by") != user_id:
+            return jsonify({"error": "forbidden", "message": "Access denied: workers can only view their own records."}), 403
         if isinstance(rec.get("structured_record"), dict) and isinstance(rec["structured_record"].get("paediatric_screening"), dict):
             rec["paediatric_screening"] = rec["structured_record"]["paediatric_screening"]
 
@@ -3188,6 +3239,15 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         if pg_mode:
             if not is_supabase_enabled():
                 return jsonify({"error": "Supabase Cloud is currently unavailable. Please check your connection and try again.", "code": "SUPABASE_UNAVAILABLE"}), 503
+            for p_key in ("page1_preview", "page2_preview"):
+                p_url = str(existing.get(p_key) or "")
+                if "/api/files/" in p_url:
+                    fid = p_url.rsplit("/api/files/", 1)[-1].split("?", 1)[0].strip()
+                    if fid:
+                        try:
+                            database.delete_file_by_id(fid, db_path=db_path)
+                        except Exception:
+                            pass
             success = bool(supabase_service.delete_record(record_id))
         else:
             if is_supabase_enabled():
@@ -3206,6 +3266,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
     @app.route("/api/records/<record_id>/referral-slip", methods=["GET"])
     def get_referral_slip(record_id):
         """Generate and stream a 1-page printable clinical referral slip PDF."""
+        from flask import g
         rec = database.get_record_by_id(record_id, db_path)
         if not rec:
             return jsonify({"error": "Record not found"}), 404
@@ -3216,6 +3277,12 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 "error": "forbidden",
                 "message": "Cross-organization access forbidden: record does not belong to caller organization."
             }), 403
+        user_role = getattr(g, "user_role", None)
+        user_id = getattr(g, "user_id", None)
+        if user_role not in ("community_admin", "worker"):
+            return jsonify({"error": "forbidden", "message": "Authorized role required."}), 403
+        if user_role == "worker" and rec.get("scanned_by") != user_id:
+            return jsonify({"error": "forbidden", "message": "Access denied: workers can only view their own referral slips."}), 403
 
         p_dir = database.get_private_upload_dir()
         pdf_dir = os.path.join(p_dir, "referral_slips")
@@ -3979,7 +4046,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
 
         # Save to private upload directory outside static root (Rule 10.1)
         try:
-            target_org = getattr(g, "org_id", "org_default")
+            target_org = getattr(g, "org_id", None) or getattr(g, "community_id", None) or "org_default"
             file_id = database.save_private_file(
                 org_id=target_org,
                 record_id=None,
@@ -4985,7 +5052,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                 r_rot = supabase_service._session.patch(
                     f"{supabase_service.url}/rest/v1/communities?id=eq.{comm_id}",
                     headers={**supabase_service._headers(), "Prefer": "return=representation"},
-                    json={"community_code": generated_code},
+                    json={"code": generated_code},
                     timeout=6,
                 )
                 rows = r_rot.json() if r_rot.status_code in (200, 201) else []
@@ -5236,6 +5303,52 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         worker_email = f"{worker_id}@worker.camp"
         now = datetime.now(timezone.utc).isoformat()
 
+        from backend.services.auth_service import create_access_token, hash_pin, verify_pin, check_account_locked, record_login_attempt
+
+        # Verify existing password protection BEFORE mutating records or issuing a token
+        existing_pin_hash = None
+        existing_pin_salt = None
+        if is_supabase_enabled():
+            try:
+                r_pw = supabase_service._session.get(
+                    f"{supabase_service.url}/rest/v1/doctors?id=eq.{worker_id}&select=pin_hash,pin_salt&limit=1",
+                    headers=supabase_service._headers(),
+                    timeout=5,
+                )
+                if r_pw.status_code == 200 and r_pw.json():
+                    existing_pin_hash = r_pw.json()[0].get("pin_hash")
+                    existing_pin_salt = r_pw.json()[0].get("pin_salt")
+            except Exception:
+                pass
+        if not existing_pin_hash and not database.is_postgres_mode(db_path):
+            try:
+                with database.get_db_connection(db_path) as conn:
+                    row_pw = conn.execute("SELECT pin_hash, pin_salt FROM doctors WHERE id = ? LIMIT 1;", (worker_id,)).fetchone()
+                    if row_pw and row_pw[0]:
+                        existing_pin_hash = row_pw[0]
+                        existing_pin_salt = row_pw[1] if len(row_pw) > 1 else None
+            except Exception:
+                pass
+
+        if existing_pin_hash:
+            lock_key = f"wrk:{worker_name.lower()}"
+            is_locked, remaining_sec = check_account_locked(lock_key)
+            if is_locked:
+                return jsonify({
+                    "error": "Too many failed attempts. Please try again later.",
+                    "code": "ACCOUNT_LOCKED",
+                    "remaining_seconds": remaining_sec,
+                }), 403
+            if not raw_pass:
+                return jsonify({
+                    "error": "This worker account is password-protected. Please sign in with your password.",
+                    "code": "PASSWORD_REQUIRED",
+                }), 401
+            if not verify_pin(raw_pass, existing_pin_hash, existing_pin_salt):
+                record_login_attempt(lock_key, success=False)
+                return jsonify({"error": "Invalid worker password.", "code": "INVALID_CREDENTIALS"}), 401
+            record_login_attempt(lock_key, success=True)
+
         if not database.is_postgres_mode(db_path):
             try:
                 with database.get_db_connection(db_path) as conn:
@@ -5277,9 +5390,8 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             db_path=db_path
         )
 
-        from backend.services.auth_service import create_access_token, hash_pin, verify_pin, check_account_locked, record_login_attempt
-        pin_hash_val, pin_salt_val = (hash_pin(raw_pass) if raw_pass else (None, None))
-        has_password = bool(pin_hash_val)
+        pin_hash_val, pin_salt_val = (hash_pin(raw_pass) if (raw_pass and not existing_pin_hash) else (None, None))
+        has_password = bool(existing_pin_hash or pin_hash_val)
         if pin_hash_val:
             if is_supabase_enabled():
                 try:
@@ -5299,26 +5411,6 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                             (pin_hash_val, pin_salt_val, now, worker_id),
                         )
                         conn.commit()
-                except Exception:
-                    pass
-        else:
-            if is_supabase_enabled():
-                try:
-                    r_pw = supabase_service._session.get(
-                        f"{supabase_service.url}/rest/v1/doctors?id=eq.{worker_id}&select=pin_hash&limit=1",
-                        headers=supabase_service._headers(),
-                        timeout=5,
-                    )
-                    if r_pw.status_code == 200 and r_pw.json():
-                        has_password = bool(r_pw.json()[0].get("pin_hash"))
-                except Exception:
-                    pass
-            if not has_password and not database.is_postgres_mode(db_path):
-                try:
-                    with database.get_db_connection(db_path) as conn:
-                        row_pw = conn.execute("SELECT pin_hash FROM doctors WHERE id = ? LIMIT 1;", (worker_id,)).fetchone()
-                        if row_pw and row_pw[0]:
-                            has_password = True
                 except Exception:
                     pass
 
@@ -5430,14 +5522,18 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         if is_supabase_enabled():
             try:
                 import urllib.parse as _up
-                q_name = _up.quote(worker_name)
+                escaped_name = worker_name.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_").replace("*", "\\*")
+                q_name = _up.quote(escaped_name, safe="")
                 r = supabase_service._session.get(
                     f"{supabase_service.url}/rest/v1/doctors?community_role=eq.worker&is_active=eq.true&full_name=ilike.{q_name}&select=id,email,full_name,community_id,community_code,pin_hash,pin_salt",
                     headers=supabase_service._headers(),
                     timeout=5,
                 )
                 if r.status_code == 200 and isinstance(r.json(), list):
-                    candidates.extend(r.json())
+                    candidates.extend(
+                        row for row in r.json()
+                        if str(row.get("full_name") or "").strip().lower() == worker_name.lower()
+                    )
             except Exception as e:
                 logger.warning("Supabase worker-login lookup error: %s", e)
 
@@ -6119,6 +6215,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                     email_verified=True
                 )
                 if prov and prov.get("success"):
+                    g._caller_communities_cache = {}
                     caller_comms = sorted(get_caller_communities())
             except Exception as prov_err:
                 logger.warning("auth_me auto-provision workspace skipped: %s", prov_err)
@@ -6622,13 +6719,14 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
                     t_think_sum = sum(int(c.get("tokens_think") or 0) for c in calls_made)
                     cost_rs_sum = round(sum(float(c.get("cost_rs") or 0.0) for c in calls_made), 4)
                     ext_data_dict = result.get("data") if isinstance(result.get("data"), dict) else {}
+                    effective_rec_id = result.get("record_id") or record_id
                     postgres_service.log_ai_usage_event(
                         org_id=str(target_org),
-                        record_id=record_id,
+                        record_id=effective_rec_id,
                         usage_data={
                             "request_id": req_id,
                             "camp_id": camp_id,
-                            "record_id": record_id,
+                            "record_id": effective_rec_id,
                             "person_name": ext_data_dict.get("person_name"),
                             "tokens_in": t_in_sum,
                             "tokens_in_uncached": t_in_uncached_sum,
@@ -6876,7 +6974,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             return jsonify({"error": f"Template '{t_id}' not registered.", "code": "TEMPLATE_NOT_FOUND"}), 404
 
         # Save permanent scan file in private directory outside static root (Rule 10.1)
-        target_org = getattr(g, "org_id", "org_default")
+        target_org = getattr(g, "org_id", None) or getattr(g, "community_id", None) or "org_default"
         f_id = database.save_private_file(
             org_id=target_org,
             record_id=None,
@@ -6952,8 +7050,8 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             "guardrail_parameters": {
                 "flag_confidence": float(os.getenv("FLAG_CONFIDENCE", "0.8")),
                 "flag_confidence_measure": float(os.getenv("FLAG_CONFIDENCE_MEASURE", "0.9")),
-                "image_max_edge_px": int(os.getenv("IMAGE_MAX_EDGE_PX", "1568")),
-                "timeout_seconds": int(os.getenv("AI_TIMEOUT_SECONDS", "60")),
+                "image_max_edge_px": int(os.getenv("IMAGE_MAX_EDGE_PX", "1400")),
+                "timeout_seconds": int(os.getenv("AI_TIMEOUT_SECONDS", "75")),
                 "max_retries": int(os.getenv("AI_MAX_RETRIES", "2")),
                 "temperature": 0.0,
                 "max_output_tokens": 4000
@@ -6966,12 +7064,16 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         """Returns papers included, used, left, add-on papers, renewal date, and cost this month (Admin-Only)."""
         if not is_admin_request():
             return jsonify({"error": "forbidden", "message": "Admin authorization required to access usage telemetry."}), 403
-        org_id = request.headers.get("X-Org-ID") or request.args.get("org_id") or "org_default"
+        caller_comms = get_caller_communities()
+        explicit_org = request.headers.get("X-Org-ID") or request.args.get("org_id")
+        if explicit_org and explicit_org != "org_default" and not check_community_access(explicit_org):
+            return jsonify({"error": "forbidden", "message": "Cross-organization access forbidden."}), 403
+        real_comms = [c for c in caller_comms if c not in ("comm_demo", "comm_main_hub", "org_default", "comm_default")]
+        org_id = explicit_org or (sorted(real_comms)[0] if real_comms else getattr(g, "org_id", None)) or "org_default"
         if pg_mode:
             if not is_supabase_enabled():
                 return jsonify({"error": "Supabase Cloud is currently unavailable. Please check your connection and try again.", "code": "SUPABASE_UNAVAILABLE"}), 503
             from backend.services.postgres_service import postgres_service
-            caller_comms = get_caller_communities()
             used = sum(postgres_service.count_records(community_id=cid) for cid in caller_comms)
             quota_limit = max(1, int(os.getenv("MONTHLY_QUOTA_LIMIT", "5000")))
             return jsonify({"org_id": org_id, "papers_included": quota_limit, "papers_used": used, "papers_left": max(0, quota_limit - used), "addon_papers": 0, "cost_inr": 0.0})
@@ -6983,7 +7085,10 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         """Returns paginated usage ledger entries (Admin-Only)."""
         if not is_admin_request():
             return jsonify({"error": "forbidden", "message": "Admin authorization required to access usage ledger."}), 403
-        org_id = request.headers.get("X-Org-ID") or request.args.get("org_id") or "org_default"
+        explicit_org = request.headers.get("X-Org-ID") or request.args.get("org_id")
+        if explicit_org and explicit_org != "org_default" and not check_community_access(explicit_org):
+            return jsonify({"error": "forbidden", "message": "Cross-organization access forbidden."}), 403
+        org_id = explicit_org or "org_default"
         if pg_mode:
             if not is_supabase_enabled():
                 return jsonify({"error": "Supabase Cloud is currently unavailable. Please check your connection and try again.", "code": "SUPABASE_UNAVAILABLE"}), 503
@@ -7014,6 +7119,8 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             return jsonify({"error": "forbidden", "message": "Admin authorization required to toggle AI kill switch."}), 403
         data = request.get_json(silent=True) or {}
         org_id = data.get("org_id")
+        if org_id and org_id not in ("all", "global") and not check_community_access(org_id):
+            return jsonify({"error": "forbidden", "message": "Cross-organization access forbidden."}), 403
         paused = bool(data.get("paused", True))
         if pg_mode:
             from backend.services.postgres_service import postgres_service
@@ -7070,14 +7177,15 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         record_ids: Optional[List[str]] = None,
         form_type: Optional[str] = None
     ) -> int:
-        status_filter = "reviewed" if only_reviewed else None
         records = database.list_records(
             camp_id=camp_id,
-            status=status_filter,
+            status=None,
             community_id=community_id,
             limit=10000,
             db_path=db_path
         ) or []
+        if only_reviewed:
+            records = [r for r in records if r.get("status") in ("reviewed", "approved")]
         if record_ids:
             rec_id_set = {str(x).strip() for x in record_ids if str(x).strip()}
             records = [r for r in records if str(r.get("id")) in rec_id_set or str(r.get("record_id")) in rec_id_set]
@@ -7438,7 +7546,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         }
 
         if fmt == "csv":
-            csv_data = record_service.generate_csv_export(camp_id=camp_id, only_reviewed=False)
+            csv_data = record_service.generate_csv_export(camp_id=camp_id, only_reviewed=False, community_id=community_id)
             audit_ok, audit_err = perform_export_audit(community_id, export_type, export_scope, row_count, camp_id)
             if not audit_ok:
                 return jsonify({
@@ -7458,6 +7566,7 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
             camp_id=camp_id,
             only_reviewed=False,
             form_type=form_type,
+            community_id=community_id,
             record_ids=record_ids
         )
         audit_ok, audit_err = perform_export_audit(community_id, export_type, export_scope, row_count, camp_id)

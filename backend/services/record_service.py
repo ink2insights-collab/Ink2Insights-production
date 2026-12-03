@@ -262,11 +262,10 @@ class RecordService:
         org_id: Optional[str] = None
     ) -> str:
         """Generate RFC 4180 compliant CSV of records with formula injection protection."""
-        status_filter = "reviewed" if only_reviewed else None
         target_org = org_id or community_id
         local_records = database.list_records(
             camp_id=camp_id,
-            status=status_filter,
+            status=None,
             community_id=target_org,
             limit=10000,
             db_path=self.db_path
@@ -278,7 +277,7 @@ class RecordService:
                 if supabase_service.is_available():
                     sup_recs = supabase_service.list_records(
                         camp_id=camp_id,
-                        status=status_filter,
+                        status=None,
                         community_id=target_org,
                         limit=10000
                     )
@@ -290,6 +289,8 @@ class RecordService:
         for r in local_records:
             merged_map[r["id"]] = r
         records = list(merged_map.values())
+        if only_reviewed:
+            records = [r for r in records if r.get("status") in ("reviewed", "approved")]
 
         output = io.StringIO()
         writer = csv.writer(output, quoting=csv.QUOTE_MINIMAL, lineterminator="\r\n")
@@ -497,11 +498,10 @@ class RecordService:
         record_ids: Optional[List[str]] = None
     ) -> bytes:
         """Generate formatted Excel (.xlsx) workbook with columns in exact form field order (Page 1 → Page 2)."""
-        status_filter = "reviewed" if only_reviewed else None
         target_org = org_id or community_id
         local_records = database.list_records(
             camp_id=camp_id,
-            status=status_filter,
+            status=None,
             community_id=target_org,
             limit=10000,
             db_path=self.db_path
@@ -515,7 +515,7 @@ class RecordService:
                 if supabase_service.is_available():
                     sup_recs = supabase_service.list_records(
                         camp_id=camp_id,
-                        status=status_filter,
+                        status=None,
                         community_id=target_org,
                         limit=10000
                     )
@@ -531,6 +531,8 @@ class RecordService:
         for r in local_records:
             merged_map[r["id"]] = r
         records = list(merged_map.values())
+        if only_reviewed:
+            records = [r for r in records if r.get("status") in ("reviewed", "approved")]
         if camps is None:
             camps = local_camps
         if record_ids and records:
@@ -1899,9 +1901,13 @@ class RecordService:
         underweight = sum(1 for r in records if "underweight" in str(r.get("bmi_classification", "")).lower())
         overweight = sum(1 for r in records if any(k in str(r.get("bmi_classification", "")).lower() for k in ("overweight", "obese")))
         htn = sum(1 for r in records if any(k in str(r.get("bp_classification", "")).lower() for k in ("stage 1", "stage 2", "hypertension")))
-        scoliosis = sum(1 for r in records if any("scoliosis" in str(a).lower() for a in r.get("paediatric_alerts", [])))
-        caries = sum(1 for r in records if "caries" in str(r.get("dental_caries", "")).lower())
-        vision_issues = sum(1 for r in records if str(r.get("vision_distant_right", "")).strip() not in ("", "6/6") or str(r.get("vision_distant_left", "")).strip() not in ("", "6/6"))
+        scoliosis = sum(1 for r in records if any("scoliosis" in str(a).lower() for a in (r.get("paediatric_alerts") or [])))
+        caries = sum(1 for r in records if "caries" in str(r.get("dental_caries") or "").lower())
+        vision_issues = sum(
+            1 for r in records
+            if str(r.get("vision_distant_right") or "").strip().lower() not in ("", "none", "null", "6/6")
+            or str(r.get("vision_distant_left") or "").strip().lower() not in ("", "none", "null", "6/6")
+        )
         consent_withheld = sum(1 for r in records if r.get("consent_given") is False)
 
         sum_row = [

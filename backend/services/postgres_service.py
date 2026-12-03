@@ -1282,6 +1282,16 @@ class PostgresService:
             else:
                 raise
 
+        # Link uploaded scan files in PostgreSQL files table (record_id IS NULL) so field workers can fetch previews
+        try:
+            self.link_record_files(
+                record_id=rec_id,
+                page1_preview=record_data.get("page1_preview"),
+                page2_preview=record_data.get("page2_preview"),
+            )
+        except Exception as lf_err:
+            logger.debug("Postgres link_record_files notice for %s: %s", rec_id, lf_err)
+
         # Emit zero-PHI realtime notification asynchronously in production so save isn't blocked
         cid = record_data.get("camp_id")
         comm_id = record_data.get("community_id")
@@ -1856,6 +1866,32 @@ class PostgresService:
             timeout=5
         )
         return r.status_code in (200, 204)
+
+    def link_record_files(
+        self,
+        record_id: str,
+        page1_preview: Optional[str] = None,
+        page2_preview: Optional[str] = None,
+    ) -> List[str]:
+        """Link private file rows (record_id IS NULL) referenced in previews to record_id in PostgreSQL."""
+        if not record_id:
+            return []
+        linked: List[str] = []
+        for prev in (page1_preview, page2_preview):
+            if not prev or "/api/files/" not in str(prev):
+                continue
+            fid = str(prev).rsplit("/api/files/", 1)[-1].split("?", 1)[0].strip()
+            if not fid or fid in linked:
+                continue
+            r = self._session.patch(
+                f"{self.supabase_url}/rest/v1/files?id=eq.{urllib.parse.quote(fid)}&record_id=is.null",
+                headers=self._headers(),
+                json={"record_id": record_id},
+                timeout=5,
+            )
+            if r.status_code in (200, 204):
+                linked.append(fid)
+        return linked
 
     def log_ai_usage_event(
         self,
