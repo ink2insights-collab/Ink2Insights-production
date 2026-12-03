@@ -238,3 +238,87 @@ def test_production_create_app_extract_job_route_has_no_free_var_re(audit_env):
     assert res.status_code == 404
     assert res.get_json()["message"] == "Extraction job not found."
 
+
+def test_pg_create_record_resolves_camp_default_to_active_or_new_camp(audit_env, monkeypatch):
+    """Ensure POST /api/records in Postgres mode does not fail on camp_default when org has active camps or zero camps."""
+    from backend.services.postgres_service import postgres_service
+
+    app, client, _ = audit_env
+    uuid_org = "11111111-1111-4111-8111-111111111111"
+    uuid_camp = "22222222-2222-4222-8222-222222222222"
+    tok = create_access_token(
+        user_id="doc_pg",
+        role="worker",
+        org_id=uuid_org,
+        email="worker@clinic.org",
+    )
+
+    fake_sup = MagicMock()
+    fake_sup.is_configured.return_value = True
+    fake_sup.is_available.return_value = True
+    fake_sup.get_user_communities.return_value = [
+        {"community_id": uuid_org, "status": "active", "role": "worker"}
+    ]
+    fake_sup.get_record_by_id.return_value = None
+    fake_sup.get_camp_by_id.return_value = None
+    fake_sup.invalidate_read_cache.return_value = None
+
+    monkeypatch.setitem(app.config, "SUPABASE_ENABLED", True)
+    monkeypatch.setitem(app.config, "supabase_service", fake_sup)
+    monkeypatch.setattr(database, "is_postgres_mode", lambda *a, **kw: True)
+    monkeypatch.setattr(postgres_service, "get_record_by_id", lambda rid: None)
+    monkeypatch.setattr(postgres_service, "get_camp_by_id", lambda cid: None)
+    monkeypatch.setattr(postgres_service, "list_worker_assigned_camps", lambda uid, community_id=None: [])
+
+    inserted = []
+
+    def _fake_insert(rec):
+        inserted.append(dict(rec))
+        return dict(rec)
+
+    monkeypatch.setattr(postgres_service, "insert_record", _fake_insert)
+
+    # Case 1: Org already has an active camp -> resolves camp_default to active_camp.id
+    monkeypatch.setattr(
+        postgres_service,
+        "list_camps",
+        lambda community_id=None: [
+            {"id": uuid_camp, "name": "Test1", "community_id": uuid_org, "is_archived": False}
+        ],
+    )
+    res1 = client.post(
+        "/api/records",
+        headers={"Authorization": f"Bearer {tok}"},
+        json={
+            "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
+            "camp_id": "camp_default",
+            "person_name": "Vaishnavi",
+            "is_paediatric": 1,
+        },
+    )
+    assert res1.status_code == 201, res1.get_json()
+    assert res1.get_json()["camp_id"] == uuid_camp
+    assert inserted[-1]["camp_id"] == uuid_camp
+
+    # Case 2: Org has zero active camps -> auto-creates General Health Screening Camp in Postgres
+    uuid_created = "33333333-3333-4333-8333-333333333333"
+    monkeypatch.setattr(postgres_service, "list_camps", lambda community_id=None: [])
+    monkeypatch.setattr(
+        postgres_service,
+        "create_camp",
+        lambda data: {**data, "id": uuid_created, "is_archived": False},
+    )
+    res2 = client.post(
+        "/api/records",
+        headers={"Authorization": f"Bearer {tok}"},
+        json={
+            "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2",
+            "camp_id": "camp_default",
+            "person_name": "Aarav",
+            "is_paediatric": 1,
+        },
+    )
+    assert res2.status_code == 201, res2.get_json()
+    assert res2.get_json()["camp_id"] == uuid_created
+
+

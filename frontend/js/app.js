@@ -3,9 +3,9 @@
  * Connects the phone-first touch UI with Flask REST API & Vision AI.
  */
 
-import { api, offlineQueue, registerOfflineSupport, getFileBlobUrl, refreshAuthSession } from './api.js?v=20261203_v89';
-import { DocumentScanner, DEFAULT_QUALITY_FALLBACK, compressImageBlob } from './scanner.js?v=20261203_v89';
-import { realtimeManager } from './realtime.js?v=20261203_v89';
+import { api, offlineQueue, registerOfflineSupport, getFileBlobUrl, refreshAuthSession } from './api.js?v=20261203_v90';
+import { DocumentScanner, DEFAULT_QUALITY_FALLBACK, compressImageBlob } from './scanner.js?v=20261203_v90';
+import { realtimeManager } from './realtime.js?v=20261203_v90';
 
 
 // DOM Selector Utility
@@ -1850,9 +1850,10 @@ export async function renderHome() {
     let missingTenantIdentity = false;
 
     // ── Instant Cloud Cache / Syncing Placeholder before network round-trip ──
-    const _commCacheKey = 'i2i_dash_cache_' + (localStorage.getItem('clinic_community_id') || 'default');
+    const cachedCamps = _hydrateCampsFromCache();
     let _paintedFromCache = false;
     try {
+      const _commCacheKey = 'i2i_dash_cache_' + (localStorage.getItem('clinic_community_id') || 'default');
       const rawCache = localStorage.getItem(_commCacheKey);
       if (rawCache) {
         const parsedCache = JSON.parse(rawCache);
@@ -1863,7 +1864,8 @@ export async function renderHome() {
           if ($('kpi-camps')) $('kpi-camps').textContent = parsedCache.camps.length ?? 0;
           if ($('bento-excel-rows')) $('bento-excel-rows').textContent = `${cs.total_scanned ?? 0} rows ready`;
           if ($('bento-tocheck-badge')) $('bento-tocheck-badge').textContent = `${cs.to_check ?? 0} to check`;
-          const cachedCamp = parsedCache.camps.find(c => c.id === state.selectedCampId) || parsedCache.camps[0];
+          const activeList = (state.camps && state.camps.length > 0) ? state.camps : cachedCamps;
+          const cachedCamp = activeList.find(c => c.id === state.selectedCampId) || activeList[0];
           if (cachedCamp) {
             const pct = Math.min(100, Math.round(cachedCamp.progress_pct || 0));
             if ($('home-ring')) $('home-ring').style.setProperty('--p', pct);
@@ -3400,6 +3402,50 @@ export function dismissUnsupportedModal(retake = false) {
   toast('Selected template: Paediatric School Health Screening (v9.3 / v9.7)');
 }
 
+function _hydrateCampsFromCache() {
+  if (Array.isArray(state.camps) && state.camps.length > 0) return state.camps;
+  try {
+    const key = 'i2i_dash_cache_' + (localStorage.getItem('clinic_community_id') || 'default');
+    const raw = localStorage.getItem(key);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (parsed && Array.isArray(parsed.camps) && parsed.camps.length > 0 && (Date.now() - (parsed.ts || 0) < 86400000)) {
+      state.camps = parsed.camps;
+      if (!state.selectedCampId && state.camps[0]) {
+        state.selectedCampId = state.camps[0].id;
+      }
+      return state.camps;
+    }
+  } catch (_) { }
+  return [];
+}
+
+function _populatePairsCampInputs(campsList, preserveUserTyped = false) {
+  const list = Array.isArray(campsList) ? campsList : [];
+  const selectedCamp = list.find(c => c.id === state.selectedCampId) || list[0] || null;
+  if (selectedCamp && !state.selectedCampId) {
+    state.selectedCampId = selectedCamp.id;
+  }
+  const campSelect = $('pairs-camp-select');
+  const campDatalist = $('pairs-camp-datalist');
+  const campInput = $('pairs-camp-input');
+  const defaultCampName = selectedCamp ? selectedCamp.name : '';
+
+  if (campDatalist) {
+    campDatalist.innerHTML = list.map(c =>
+      `<option value="${escapeHtml(c.name)}">${escapeHtml(c.name)}</option>`
+    ).join('');
+  }
+  if (campSelect) {
+    campSelect.innerHTML = list.map(c =>
+      `<option value="${c.id}" ${c.id === state.selectedCampId ? 'selected' : ''}>${escapeHtml(c.name)}</option>`
+    ).join('');
+  }
+  if (campInput && (!preserveUserTyped || !campInput.value.trim())) {
+    campInput.value = defaultCampName || '';
+  }
+}
+
 function proceedToPairsScreen() {
   state.retakeTargetPage = null;
   const p1 = state.pageUrls[0];
@@ -3539,26 +3585,17 @@ function proceedToPairsScreen() {
     if (familyWarn) familyWarn.style.display = 'none';
   }
 
-  // Populate Camp Dropdown & Datalist in Pairs
-  const campSelect = $('pairs-camp-select');
-  const campDatalist = $('pairs-camp-datalist');
-  const campInput = $('pairs-camp-input');
-  const defaultCampName = selectedCamp ? selectedCamp.name : (campsList[0] ? campsList[0].name : '');
-
-  if (campDatalist) {
-    campDatalist.innerHTML = campsList.map(c =>
-      `<option value="${escapeHtml(c.name)}">${escapeHtml(c.name)}</option>`
-    ).join('');
-  }
-
-  if (campSelect) {
-    campSelect.innerHTML = campsList.map(c =>
-      `<option value="${c.id}" ${c.id === state.selectedCampId ? 'selected' : ''}>${escapeHtml(c.name)}</option>`
-    ).join('');
-  }
-
-  if (campInput) {
-    campInput.value = defaultCampName || '';
+  // Populate Camp Dropdown & Datalist in Pairs (hydrate cache + lazy fetch if memory empty)
+  const initialCamps = _hydrateCampsFromCache();
+  _populatePairsCampInputs(initialCamps, false);
+  if (initialCamps.length === 0 && typeof api.getCamps === 'function') {
+    api.getCamps().then(fetched => {
+      if (Array.isArray(fetched) && fetched.length > 0) {
+        state.camps = fetched;
+        if (!state.selectedCampId) state.selectedCampId = fetched[0].id;
+        _populatePairsCampInputs(fetched, true);
+      }
+    }).catch(() => { });
   }
 
   if ($('pairs-person-name')) $('pairs-person-name').value = '';
@@ -3649,7 +3686,16 @@ export async function saveAndExtract() {
   const err = $('pairs-err');
   const runBtn = $('extract-run-btn');
 
-  const campsList = Array.isArray(state.camps) ? state.camps : [];
+  let campsList = _hydrateCampsFromCache();
+  if (campsList.length === 0 && typeof api.getCamps === 'function') {
+    const fetchedCamps = await api.getCamps().catch(() => []);
+    if (Array.isArray(fetchedCamps) && fetchedCamps.length > 0) {
+      campsList = fetchedCamps;
+      state.camps = fetchedCamps;
+      if (!state.selectedCampId) state.selectedCampId = fetchedCamps[0].id;
+      _populatePairsCampInputs(fetchedCamps, true);
+    }
+  }
   let campId = null;
 
   // 1. Try to match typed organization name against existing camps by ID or Name
@@ -3759,6 +3805,10 @@ export async function saveAndExtract() {
     let clientUploadDurationMs = 0;
 
     if (recordPayload) {
+      if (campId && campId !== 'camp_default' && recordPayload.camp_id !== campId) {
+        recordPayload.camp_id = campId;
+        savePendingExtract(state.draftRecordId, recordPayload);
+      }
       setExtStage(75, 'Recovering Scan…', 'Saving already-transcribed record without re-calling AI');
     } else {
       // Pre-AI duplicate check if name was manually entered before calling Claude
@@ -3895,11 +3945,12 @@ export async function saveAndExtract() {
 
     const recovered = Boolean(state.draftRecordId && loadPendingExtract(state.draftRecordId));
     const errCode = (ex.data && ex.data.code) || '';
+    const errDetail = ex.message || (ex.data && (ex.data.message || ex.data.error)) || '';
     const errMsg = recovered
-      ? 'AI scan succeeded and was saved locally, but database filing hit a temporary error. Tap Save again to file without re-scanning.'
+      ? `AI scan succeeded and was saved locally, but database filing hit an error${errDetail ? ` (${errDetail})` : ''}. Tap Save again to file without re-scanning.`
       : ((errCode === 'EXTRACTION_OUTCOME_UNCERTAIN' || errCode === 'EXTRACTION_PENDING_RECONCILIATION')
         ? 'AI extraction outcome is uncertain or pending reconciliation. Please do not rescan blindly; ask an administrator to resolve it.'
-        : (ex.message || (ex.data && ex.data.error) || 'AI extraction failed. Please check network connection and retry.'));
+        : (errDetail || 'AI extraction failed. Please check network connection and retry.'));
     toast(recovered ? errMsg : `Extraction failed: ${errMsg}`, true);
     if (err) err.textContent = recovered ? errMsg : `Extraction failed: ${errMsg}`;
   } finally {

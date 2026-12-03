@@ -2521,6 +2521,47 @@ def create_app(db_path: Optional[str] = None, database_backend: Optional[str] = 
         if database.is_postgres_mode():
             from backend.services.postgres_service import postgres_service
             existing_camp = postgres_service.get_camp_by_id(camp_id)
+            if not existing_camp and camp_id == "camp_default":
+                primary_comm = payload.get("community_id") or getattr(g, "org_id", None) or (next(iter(caller_comms)) if caller_comms else None)
+                resolved_camp = None
+                if primary_comm and is_valid_uuid(str(primary_comm)):
+                    if user_role == "worker" and getattr(g, "user_id", None):
+                        try:
+                            wrk_camps = [
+                                c for c in (postgres_service.list_worker_assigned_camps(str(g.user_id), community_id=str(primary_comm)) or [])
+                                if not c.get("is_archived")
+                            ]
+                            if wrk_camps:
+                                resolved_camp = wrk_camps[0]
+                        except Exception as wrk_list_err:
+                            logger.warning("Postgres worker camp fallback lookup failed for %s: %s", g.user_id, wrk_list_err)
+                    if not resolved_camp:
+                        try:
+                            org_camps = [
+                                c for c in (postgres_service.list_camps(community_id=str(primary_comm)) or [])
+                                if not c.get("is_archived")
+                            ]
+                            if org_camps:
+                                resolved_camp = org_camps[0]
+                        except Exception as list_err:
+                            logger.warning("Postgres list_camps fallback lookup failed for %s: %s", primary_comm, list_err)
+                    if not resolved_camp:
+                        try:
+                            resolved_camp = postgres_service.create_camp({
+                                "name": "General Health Screening Camp",
+                                "expected_records": 100,
+                                "date_str": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                                "location": "Field Screening",
+                                "target_group": payload.get("target_group") or "paediatric",
+                                "community_id": str(primary_comm),
+                                "created_by": getattr(g, "user_id", None),
+                            })
+                        except Exception as pg_camp_err:
+                            logger.warning("Auto-creation of Postgres fallback camp failed: %s", pg_camp_err)
+                if resolved_camp and resolved_camp.get("id"):
+                    existing_camp = resolved_camp
+                    camp_id = resolved_camp["id"]
+                    payload["camp_id"] = camp_id
         else:
             existing_camp = database.get_camp_by_id(camp_id, db_path)
             if not existing_camp and camp_id != "camp_default" and is_supabase_enabled():
