@@ -38,7 +38,8 @@ IDENTITY_FIELDS: Set[str] = {
     "class",
     "section",
     "roll_number",
-    "blood_group"
+    "blood_group",
+    "consent_given"
 }
 
 CLINICAL_FIELDS: Set[str] = {

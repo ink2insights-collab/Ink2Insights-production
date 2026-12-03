@@ -367,4 +367,20 @@ def test_worker_login_prefers_camp_assigned_account_over_legacy_orphan(audit_env
     assert res_unassigned.get_json()["code"] == "NO_ASSIGNED_CAMP"
 
 
+def test_worker_can_toggle_and_save_screening_consent():
+    """Ensure consent_given is permitted for Field Workers and #rev-consent-screening stays editable in frontend."""
+    from backend.services.field_permissions import validate_field_worker_edits
+
+    allowed, offending = validate_field_worker_edits({"person_name": "TANIA JAIN", "consent_given": 1})
+    assert allowed is True
+    assert offending == []
+
+    js_path = os.path.join(os.path.dirname(__file__), "..", "frontend", "js", "app.js")
+    with open(js_path, "r", encoding="utf-8") as f:
+        js_src = f.read()
+    assert "'rev-consent-screening'" in js_src
+    assert "base.personal_information.consent_screening = $('rev-consent-screening').checked ? 'Yes' : 'No'" in js_src
+
+
+
 

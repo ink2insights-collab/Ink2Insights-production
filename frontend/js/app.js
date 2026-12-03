@@ -3,9 +3,9 @@
  * Connects the phone-first touch UI with Flask REST API & Vision AI.
  */
 
-import { api, offlineQueue, registerOfflineSupport, getFileBlobUrl, refreshAuthSession } from './api.js?v=20261203_v91';
-import { DocumentScanner, DEFAULT_QUALITY_FALLBACK, compressImageBlob } from './scanner.js?v=20261203_v91';
-import { realtimeManager } from './realtime.js?v=20261203_v91';
+import { api, offlineQueue, registerOfflineSupport, getFileBlobUrl, refreshAuthSession } from './api.js?v=20261203_v92';
+import { DocumentScanner, DEFAULT_QUALITY_FALLBACK, compressImageBlob } from './scanner.js?v=20261203_v92';
+import { realtimeManager } from './realtime.js?v=20261203_v92';
 
 
 // DOM Selector Utility
@@ -4606,8 +4606,9 @@ export function renderStaticReview(record) {
   const currentRole = getCurrentUserRole();
   const isFieldWorker = currentRole === 'worker';
   const identityInputs = new Set([
+    'rev-consent-screening',
     'rev-name', 'rev-age', 'rev-gender', 'rev-dob', 'rev-blood', 'rev-blood-group', 'rev-exam-date', 'rev-mobile',
-    'rev-email', 'rev-address', 'rev-id-num', 'rev-adm-id', 'rev-institution', 'rev-school', 'rev-parent-name',
+    'rev-email', 'rev-address', 'rev-id-num', 'rev-doc-id', 'rev-adm-id', 'rev-institution', 'rev-school', 'rev-parent-name',
     'rev-class', 'rev-section', 'rev-class-and-section', 'rev-roll'
   ]);
 
@@ -5945,6 +5946,7 @@ export function buildFullStructuredReviewPayload() {
   // Explicitly cleared fields remain cleared ('').
   // Unrendered clinical fields in base are preserved without data loss.
   base.personal_information = base.personal_information || {};
+  if ($('rev-consent-screening')) base.personal_information.consent_screening = $('rev-consent-screening').checked ? 'Yes' : 'No';
   if ($('rev-name')) base.personal_information.full_name = $('rev-name').value.trim();
   if ($('rev-age')) base.personal_information.age = $('rev-age').value.trim();
   if ($('rev-gender')) base.personal_information.gender = $('rev-gender').value.trim();
@@ -6431,6 +6433,7 @@ export async function saveDraftReview() {
       referral_details: $('rev-referral') ? $('rev-referral').value.trim() : (state.activeRecord.referral_details || ''),
       reviewer_notes: $('rev-doctor-notes')?.value.trim() || 'Draft review saved.',
       structured_record: fullStructured,
+      consent_given: ($('rev-consent-screening')?.checked ?? true) ? 1 : 0,
       status: 'needs_review'
     };
 
