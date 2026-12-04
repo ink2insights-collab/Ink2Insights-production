@@ -21,6 +21,6 @@ services:
       - key: AI_MAX_RETRIES
         value: "2"
       - key: AI_CONCURRENCY_MAX_WORKERS
-        value: "10"
+        value: "6"
       - key: AI_DISPATCH_STAGGER_MS
-        value: "50"
+        value: "150"
