@@ -1565,10 +1565,10 @@ class PostgresService:
             rows = r.json() or []
         else:
             req_limit = max(1, int(limit))
-            if req_limit <= 1000:
+            if req_limit <= 200:
                 base_params.append(f"limit={req_limit}")
                 url = f"{self.supabase_url}/rest/v1/records?{'&'.join(base_params)}"
-                r = self._session.get(url, headers=headers, timeout=10)
+                r = self._session.get(url, headers=headers, timeout=20)
                 if r.status_code not in (200, 206):
                     raise RuntimeError(f"Failed listing records from PostgreSQL ({r.status_code}): {r.text}")
                 rows = r.json() or []
@@ -1577,9 +1577,9 @@ class PostgresService:
                 offset = 0
                 base_qs = "&".join(base_params)
                 while len(rows) < req_limit:
-                    batch_sz = min(1000, req_limit - len(rows))
+                    batch_sz = min(200, req_limit - len(rows))
                     url = f"{self.supabase_url}/rest/v1/records?{base_qs}&limit={batch_sz}&offset={offset}"
-                    r = self._session.get(url, headers=headers, timeout=12)
+                    r = self._session.get(url, headers=headers, timeout=25)
                     if r.status_code not in (200, 206):
                         raise RuntimeError(f"Failed listing records from PostgreSQL ({r.status_code}): {r.text}")
                     batch = r.json() or []
